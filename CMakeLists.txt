@@ -212,6 +212,22 @@ if(A11Y_SF_BUILD_UI)
     set_target_properties(a11y_soundfont PROPERTIES
         WIN32_EXECUTABLE TRUE
     )
+    add_custom_command(TARGET a11y_soundfont POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E remove_directory "$<TARGET_FILE_DIR:a11y_soundfont>/docs"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${CMAKE_CURRENT_SOURCE_DIR}/docs"
+            "$<TARGET_FILE_DIR:a11y_soundfont>/docs"
+        COMMENT "Bundling docs/ into $<TARGET_FILE_DIR:a11y_soundfont>/docs"
+    )
+    add_custom_target(a11y_soundfont_docs ALL
+        COMMAND ${CMAKE_COMMAND} -E remove_directory "$<TARGET_FILE_DIR:a11y_soundfont>/docs"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${CMAKE_CURRENT_SOURCE_DIR}/docs"
+            "$<TARGET_FILE_DIR:a11y_soundfont>/docs"
+        COMMENT "Syncing docs/ beside a11y_soundfont executable"
+    )
+    add_dependencies(a11y_soundfont_docs a11y_soundfont)
+    install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/docs" DESTINATION .)
 endif()
 
 if(A11Y_SF_BUILD_TESTS)

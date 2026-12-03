@@ -107,3 +107,23 @@ Khởi tạo và hoàn thiện ứng dụng **a11y soundfont** (phiên bản đ�
   - `python -m pytest tests\a11y_e2e\test_ui_accessibility.py -v` -> `7 / 7` passed (`194.24s`), gồm cả `test_instrument_stereo_zone_group_and_paired_editing` kiểm tra bind stereo sample -> nút nhóm `Stereo Zone` -> mở rộng con L/R -> sửa `Velocity range` & `Key range` 1 lần cập nhật cả 2 con mà giữ nguyên `Pan` `Mixed (L: -50.000, R: 50.000)` -> `Duplicate Selected`, `Undo`, và `Delete Selected`.
 
 
+## Nhật ký phát triển — 2026-12-03 (Đồng bộ toàn bộ tài liệu tính năng & Đóng gói `docs/` khi build)
+
+### Mục tiêu đã hoàn thành
+1. **Đặc tả Spec Kit (`specs/005-docs-sync-and-build-bundle/`)**:
+   - Đã lập và hoàn thiện `spec.md`, `plan.md`, `tasks.md`, `checklists/requirements.md` và cập nhật `.specify/feature.json`.
+2. **Cập nhật đầy đủ bộ tài liệu người dùng (`docs/`) & README GitHub (`README.md`)**:
+   - `docs/QUICKSTART.md`, `docs/GUIDE_EN.md`, `docs/GUIDE_VI.md`: Bổ sung đầy đủ toàn bộ tính năng đang có trong ứng dụng nhưng còn thiếu trước đó: nhóm Sample Stereo cha-con (`Stereo Group`), nút và công cụ `Auto-Tune Pitch`, bật/tắt nghe thử tức thì (`Audition Sample`, `Audition Loop Seam`, `F9`, `Enter`), `Calibration Tone (A4)`, nhóm `Stereo Zone` trong Instrument và sửa đồng bộ Generator/Modulator (`Mixed (L: ..., R: ...)` & bảo vệ không xóa nhầm khi để trống ô nhập), nhân bản `Ctrl+D`, toàn bộ phím tắt, định dạng tệp mở/nhập/lưu/xuất, và bảng tham chiếu đầy đủ 19 công cụ trong menu `Tools`.
+   - `README.md`: Chuẩn hóa thành trang README GitHub dành cho nhà phát triển (mô tả dự án, yêu cầu hệ thống/thư viện `wxWidgets 3.2.9`, `zlib`, `Ogg`, `Vorbis`, `FLAC`, `Opus`, `libsndfile`, `RtAudio`, `RtMidi`, `doctest`, `pytest` + `pywinauto`, các lệnh cấu hình/build/test bằng CMake Preset, giấy phép GPL-3.0, và liên kết sang `docs/`).
+   - Đã chạy kiểm tra trợ năng Markdown (`markdown-scanner` / `markdown-a11y-assistant`) cho cả 4 tệp và khắc phục toàn bộ các điểm góp ý (thêm câu mô tả trước mỗi bảng, tách câu dài, giải thích các thuật ngữ/viết tắt như `NVDA`, `E2E`, `ADSR`, `DAWs`, `dBFS`, `RMS`, `LUFS`, `HNR`).
+3. **Đóng gói tự động thư mục `docs/` khi build (`CMakeLists.txt`)**:
+   - Bên trong `if(A11Y_SF_BUILD_UI)`, thêm lệnh `POST_BUILD` trên `a11y_soundfont`, target `a11y_soundfont_docs` (`ALL`, phụ thuộc `a11y_soundfont`), và `install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/docs" DESTINATION .)` để xóa bản cũ và sao chép sạch thư mục `docs/` sang `$<TARGET_FILE_DIR:a11y_soundfont>/docs` (`build\Release\docs\`) ở mọi lần build, kể cả khi chỉ chỉnh sửa tệp Markdown trong `docs/`.
+
+### Lệnh Build & Kết quả Kiểm thử (đã xác minh sau lần sửa cuối)
+- **Biên dịch Release & Đồng bộ `docs/`**: `cmake --build --preset win64-release --parallel` -> Thành công; xác minh `build\Release\docs\` chứa đủ `QUICKSTART.md` (`5384` bytes), `GUIDE_EN.md` (`17196` bytes), `GUIDE_VI.md` (`20071` bytes), kể cả trong lần build tăng dần sau khi xóa thử tệp trong `build\Release\docs\` (hash SHA khớp `100%` với `docs\`).
+- **CTest & C++ Unit/Integration Tests**:
+  - `ctest --preset win64-release --output-on-failure` -> `1/1` Passed (`0.67s`).
+  - `.\build\tests\cpp\Release\a11y_sf_tests.exe` -> `32 / 32` test cases passed, `9074 / 9074` assertions passed (`Status: SUCCESS!`).
+
+
+
