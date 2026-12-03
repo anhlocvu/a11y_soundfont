@@ -1,6 +1,8 @@
 import ctypes
+import math
 import struct
 import time
+import wave
 from ctypes import wintypes
 from pathlib import Path
 
@@ -340,3 +342,201 @@ def test_create_instrument_and_f2_generator_edit_restores_focus(launched_app):
     assert ctype in {"List", "ListItem", "DataGrid"} or "Generators" in cname, (
         f"Expected focus restored to Generators table, got {ctype} ({cname})"
     )
+
+
+def test_tree_multiselect_space_ctrl_a_escape_and_batch_bind(launched_app):
+    _, win = launched_app
+
+    # Create two Instruments and one Preset
+    for inst_name in ("BatchInstA", "BatchInstB"):
+        _trigger_menu_shortcut(win, "New Instrument", "^+i")
+        dlg = _find_dialog(win, title="New Instrument")
+        dlg.child_window(control_type="Edit").set_edit_text(inst_name)
+        dlg.child_window(title="OK", control_type="Button").invoke()
+        dlg.wait_not("visible", timeout=5)
+        time.sleep(0.2)
+
+    _trigger_menu_shortcut(win, "New Preset", "^+p")
+    prst_dlg = _find_dialog(win, title="New Preset")
+    prst_dlg.child_window(control_type="Edit").set_edit_text("BatchPreset")
+    prst_dlg.child_window(title="OK", control_type="Button").invoke()
+    prst_dlg.wait_not("visible", timeout=5)
+    time.sleep(0.2)
+
+    tree = win.child_window(title="SoundFont Structure Tree", control_type="Tree")
+    tree.wait("visible", timeout=5)
+
+    # Expand Instruments node and locate BatchInstA / BatchInstB
+    inst_root = tree.child_window(title_re="Instruments.*", control_type="TreeItem")
+    inst_root.expand()
+    time.sleep(0.2)
+
+    inst_a = tree.child_window(title_re="BatchInstA.*", control_type="TreeItem")
+    inst_b = tree.child_window(title_re="BatchInstB.*", control_type="TreeItem")
+    inst_a.select()
+    time.sleep(0.15)
+
+    # Space marks BatchInstA, then Down + Space marks BatchInstB without losing BatchInstA
+    if _has_foreground(win):
+        tree.set_focus()
+        time.sleep(0.1)
+        keyboard.send_keys("{SPACE}")
+        time.sleep(0.15)
+        keyboard.send_keys("{DOWN}")
+        time.sleep(0.15)
+        keyboard.send_keys("{SPACE}")
+    else:
+        inst_a.set_focus()
+        user32.PostMessageW(tree.handle, WM_KEYDOWN, 0x20, 0)
+        user32.PostMessageW(tree.handle, WM_KEYUP, 0x20, 0)
+        time.sleep(0.15)
+        inst_b.select()
+        user32.PostMessageW(tree.handle, WM_KEYDOWN, 0x20, 0)
+        user32.PostMessageW(tree.handle, WM_KEYUP, 0x20, 0)
+    time.sleep(0.2)
+
+    assert "[Selected]" in tree.child_window(title_re="BatchInstA.*", control_type="TreeItem").window_text()
+    assert "[Selected]" in tree.child_window(title_re="BatchInstB.*", control_type="TreeItem").window_text()
+
+    # Escape clears selection marks
+    if _has_foreground(win):
+        keyboard.send_keys("{ESC}")
+    else:
+        user32.PostMessageW(tree.handle, WM_KEYDOWN, VK_ESCAPE, 0)
+        user32.PostMessageW(tree.handle, WM_KEYUP, VK_ESCAPE, 0)
+    time.sleep(0.2)
+
+    assert "[Selected]" not in tree.child_window(title_re="BatchInstA.*", control_type="TreeItem").window_text()
+    assert "[Selected]" not in tree.child_window(title_re="BatchInstB.*", control_type="TreeItem").window_text()
+
+    # Shift+Down marks contiguous range when foreground is active, then Escape clears again
+    if _has_foreground(win):
+        inst_a.select()
+        tree.set_focus()
+        time.sleep(0.1)
+        keyboard.send_keys("+{DOWN}")
+        time.sleep(0.2)
+        assert "[Selected]" in tree.child_window(title_re="BatchInstA.*", control_type="TreeItem").window_text()
+        assert "[Selected]" in tree.child_window(title_re="BatchInstB.*", control_type="TreeItem").window_text()
+        keyboard.send_keys("{ESC}")
+        time.sleep(0.2)
+
+    # Ctrl+A marks all Instruments in the group, then Bind Instrument to Preset... binds both
+    if _has_foreground(win):
+        keyboard.send_keys("^a")
+    else:
+        inst_a.select()
+        user32.PostMessageW(tree.handle, WM_KEYDOWN, 0x20, 0)
+        user32.PostMessageW(tree.handle, WM_KEYUP, 0x20, 0)
+        time.sleep(0.1)
+        inst_b.select()
+        user32.PostMessageW(tree.handle, WM_KEYDOWN, 0x20, 0)
+        user32.PostMessageW(tree.handle, WM_KEYUP, 0x20, 0)
+    time.sleep(0.2)
+
+    assert "[Selected]" in tree.child_window(title_re="BatchInstA.*", control_type="TreeItem").window_text()
+    assert "[Selected]" in tree.child_window(title_re="BatchInstB.*", control_type="TreeItem").window_text()
+
+    hmenu = user32.GetMenu(win.handle)
+    cmd_id = _find_menu_id(hmenu, "Bind Instrument to Preset")
+    assert cmd_id is not None and cmd_id > 0
+    user32.PostMessageW(win.handle, WM_COMMAND, cmd_id, 0)
+
+    bind_dlg = _find_dialog(win, title="Bind Instrument to Preset")
+    bind_dlg.child_window(title="OK", control_type="Button").invoke()
+    bind_dlg.wait_not("visible", timeout=5)
+    time.sleep(0.3)
+
+    prst_item = tree.child_window(title_re="BatchPreset.*2 layers.*", control_type="TreeItem")
+    assert prst_item.exists(timeout=3)
+
+
+def _write_stereo_sine_wav(path: Path, freq_hz: float = 440.0, rate: int = 44100, seconds: float = 1.0) -> None:
+    total_frames = int(rate * seconds)
+    buf = bytearray()
+    for i in range(total_frames):
+        s = int(16000.0 * math.sin(2.0 * math.pi * freq_hz * i / rate))
+        buf += struct.pack("<hh", s, s)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        wf.writeframes(bytes(buf))
+
+
+def test_stereo_sample_group_autotune_and_toggle_audition(launched_app, tmp_path):
+    _, win = launched_app
+    wav_path = tmp_path / "snare.wav"
+    _write_stereo_sine_wav(wav_path, freq_hz=440.0, rate=44100, seconds=1.0)
+
+    hmenu = user32.GetMenu(win.handle)
+    cmd_id = _find_menu_id(hmenu, "Import Audio Samples")
+    assert cmd_id is not None and cmd_id > 0
+    user32.PostMessageW(win.handle, WM_COMMAND, cmd_id, 0)
+
+    file_dlg = _find_dialog(win, title="Import Audio Samples", timeout=6.0)
+    # Win32 common file dialog File name edit box
+    name_edit = file_dlg.child_window(title="File name:", control_type="Edit")
+    if not name_edit.exists(timeout=1.0):
+        name_edit = file_dlg.child_window(control_type="Edit")
+    name_edit.set_edit_text(str(wav_path))
+    time.sleep(0.15)
+    open_btn = file_dlg.child_window(auto_id="1", control_type="Button")
+    if open_btn.exists(timeout=1.0):
+        open_btn.invoke()
+    else:
+        file_dlg.child_window(title="Open", control_type="Button", found_index=0).invoke()
+    file_dlg.wait_not("visible", timeout=5)
+    time.sleep(0.4)
+
+    tree = win.child_window(title="SoundFont Structure Tree", control_type="Tree")
+    tree.wait("visible", timeout=5)
+
+    group_item = tree.child_window(title_re=r"snare \(Stereo Group,.*", control_type="TreeItem")
+    assert group_item.exists(timeout=5), "Stereo group node 'snare' should appear under Samples"
+
+    # Expand with UIA expand (equivalent to Right Arrow) and verify L/R children
+    group_item.expand()
+    time.sleep(0.25)
+    left_item = tree.child_window(title_re=r"snare_L \(Sample, Left,.*", control_type="TreeItem")
+    right_item = tree.child_window(title_re=r"snare_R \(Sample, Right,.*", control_type="TreeItem")
+    assert left_item.exists(timeout=3)
+    assert right_item.exists(timeout=3)
+
+    # Select parent stereo group node and verify Sample Editor UIA names
+    group_item.select()
+    time.sleep(0.25)
+    unnamed = _assert_all_interactive_controls_named(win)
+    assert not unnamed, f"Unnamed controls in Stereo Sample Editor view: {unnamed}"
+
+    # Auto-Loop and Auto-Tune Pitch on the stereo group must update BOTH L and R
+    win.child_window(title="Auto-Loop", control_type="Button").invoke()
+    time.sleep(0.3)
+    win.child_window(title="Auto-Tune Root Key and Pitch", control_type="Button").invoke()
+    time.sleep(0.3)
+
+    assert tree.child_window(title_re=r"snare \(Stereo Group,.*Root A4, Loop .*", control_type="TreeItem").exists(timeout=3)
+    assert tree.child_window(title_re=r"snare_L \(Sample, Left,.*Root A4, Loop .*", control_type="TreeItem").exists(timeout=3)
+    assert tree.child_window(title_re=r"snare_R \(Sample, Right,.*Root A4, Loop .*", control_type="TreeItem").exists(timeout=3)
+
+    # Audition Sample toggles Play <-> Stop cleanly
+    aud_btn = win.child_window(title="Audition Sample", control_type="Button")
+    aud_btn.invoke()
+    time.sleep(0.2)
+    stop_btn = win.child_window(title="Stop Sample Audition", control_type="Button")
+    assert stop_btn.exists(timeout=3)
+    stop_btn.invoke()
+    time.sleep(0.2)
+    assert win.child_window(title="Audition Sample", control_type="Button").exists(timeout=3)
+
+    # Audition Bar Play/Stop Reference Note (F9) toggles cleanly as well
+    ref_play = win.child_window(title="Play Reference Note (F9)", control_type="Button")
+    ref_play.invoke()
+    time.sleep(0.2)
+    ref_stop = win.child_window(title="Stop Reference Note (F9)", control_type="Button")
+    assert ref_stop.exists(timeout=3)
+    ref_stop.invoke()
+    time.sleep(0.2)
+    assert win.child_window(title="Play Reference Note (F9)", control_type="Button").exists(timeout=3)
+
+

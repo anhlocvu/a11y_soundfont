@@ -352,3 +352,54 @@ TEST_CASE("AudioDevice host enumeration works cleanly without throwing")
         CHECK(!h.outputDevices.empty());
     }
 }
+
+TEST_CASE("Synth::isAuditionPlaying tracks active sample and preset audition lifecycle")
+{
+    SineSoundfontFixture fx;
+    Synth synth(fx.sm->getSoundfonts(), fx.sm->getMutex());
+    synth.configure(SynthCoreConfig{});
+    synth.setSampleRateAndBufferSize(48000, 256);
+    synth.setThreadCount(1);
+
+    CHECK_FALSE(synth.isAuditionPlaying());
+    const uint64_t e0 = synth.auditionStateEpoch();
+
+    // Start looped sample audition on GUI channel (-1)
+    synth.setLoopEnabled(true);
+    synth.play(EltID(elementSmpl, fx.sf2Idx, fx.smplIdx), -1, -1, 100);
+    CHECK(synth.isAuditionPlaying());
+    CHECK(synth.auditionStateEpoch() > e0);
+
+    // Stopping must immediately mark audition inactive even while release fade-out runs
+    const uint64_t e1 = synth.auditionStateEpoch();
+    synth.stop(true, true);
+    CHECK_FALSE(synth.isAuditionPlaying());
+    CHECK(synth.auditionStateEpoch() > e1);
+
+    // Starting again immediately works
+    synth.play(EltID(elementPrst, fx.sf2Idx, fx.prstIdx), -1, 60, 100);
+    CHECK(synth.isAuditionPlaying());
+    synth.stop(true, true);
+    CHECK_FALSE(synth.isAuditionPlaying());
+
+    // MIDI channel 0 note must not be misreported as GUI audition
+    synth.play(EltID(elementPrst, fx.sf2Idx, fx.prstIdx), 0, 60, 100);
+    CHECK(synth.hasVoices(fx.sf2Idx));
+    CHECK_FALSE(synth.isAuditionPlaying());
+    synth.stop(true, true);
+
+    // Unlooped sample finishes naturally and notifies callback
+    int finishedToken = -1;
+    synth.setSampleFinishedCallback([&](int tok) { finishedToken = tok; });
+    synth.setLoopEnabled(false);
+    const int tok = synth.play(EltID(elementSmpl, fx.sf2Idx, fx.smplIdx), -1, -1, 100);
+    REQUIRE(tok >= 0);
+    CHECK(synth.isAuditionPlaying());
+
+    std::vector<float> bufL(512, 0.0f), bufR(512, 0.0f);
+    for (int i = 0; i < 40; ++i)
+        synth.readData(bufL.data(), bufR.data(), 512);
+
+    CHECK(finishedToken == tok);
+    CHECK_FALSE(synth.isAuditionPlaying());
+}

@@ -195,6 +195,16 @@ bool Synth::hasVoices(int sf2Id)
     return _core.hasVoices(sf2Id);
 }
 
+bool Synth::isAuditionPlaying() const
+{
+    return _core.hasActiveAudition();
+}
+
+uint64_t Synth::auditionStateEpoch() const
+{
+    return _core.auditionStateEpoch();
+}
+
 void Synth::setSampleGain(double gainDb) { _core.setSampleGain(gainDb); }
 void Synth::setStereo(bool isStereoEnabled) { _core.setStereo(isStereoEnabled); }
 void Synth::setLoopEnabled(bool isEnabled) { _core.setLoopEnabled(isEnabled); }
@@ -289,7 +299,9 @@ void Synth::readData(float * dataL, float * dataR, uint32_t len)
 void Synth::renderMultiThreadChunks(uint32_t chunkLen, float * outL, float * outR)
 {
     VoiceList * voiceList = _core.getVoiceList();
+    const uint64_t prePrepEpoch = _core.beginAudioAuditionSync();
     voiceList->prepareComputation();
+    _core.endAudioAuditionSync(prePrepEpoch);
 
     const auto start = std::chrono::steady_clock::now();
     for (auto &eng : _engines)

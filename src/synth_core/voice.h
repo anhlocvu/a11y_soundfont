@@ -95,7 +95,7 @@ public:
     void finish();
     bool isInRelease()
     {
-        return _release || _loopMode == 2 || _releaseRequest.load(std::memory_order_relaxed) != 0 ||
+        return _release || _loopMode == 2 || _releaseRequest.load(std::memory_order_acquire) != 0 ||
                (_crossfadeLength > 0 && !_isCrossfadeIn);
     }
     bool isFinished() { return _isFinished; }

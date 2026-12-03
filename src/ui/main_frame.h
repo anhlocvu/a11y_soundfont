@@ -9,7 +9,9 @@
 #include "confmanager.h"
 #include "soundfontmanager.h"
 #include <wx/notebook.h>
+#include <wx/timer.h>
 #include <wx/wx.h>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -97,6 +99,8 @@ private:
     void onCyclePane(bool forward);
     void onToggleQwerty(bool enabled);
     void onPlayReferenceNote();
+    void toggleAuditionForElement(const EltID &id, bool stereoGroup, int key, int velocity, const wxString &playingAnnouncement);
+    void syncAuditionUiState();
     void onPanic();
     void onOpenSettings(wxCommandEvent &);
     void onShowShortcutsHelp(wxCommandEvent &);
@@ -117,6 +121,9 @@ private:
     bool _isClosing = false;
 
     std::vector<std::string> _toolIdsByMenuOffset;
+    EltID _activeAuditionId{elementUnknown};
+    wxTimer _auditionPollTimer;
+    uint64_t _lastAuditionEpoch = 0;
 };
 
 #endif // MAIN_FRAME_H

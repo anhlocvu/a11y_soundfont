@@ -152,6 +152,7 @@ public:
                                  double &slope, double &intercept);
 
     static int nextPowerOfTwo(int n); // Power of 2 greater than or equal to n (at least 1)
+    static std::string deriveStereoBaseName(const std::string &leftName, const std::string &rightName);
 
     static std::vector<uint8_t> compressSample(int16_t* data16, uint32_t sampleLength, uint32_t sampleRate, double oggQuality);
 

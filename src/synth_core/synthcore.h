@@ -82,6 +82,11 @@ public:
 
     // True if voices of a soundfont are running or about to start (they may read its sample data)
     bool hasVoices(int sf2Id);
+    // Lock-free query for GUI audition (channel -1) active state and state-change epoch
+    bool hasActiveAudition() const { return _hasActiveAudition.load(std::memory_order_acquire); }
+    uint64_t auditionStateEpoch() const { return _auditionStateEpoch.load(std::memory_order_acquire); }
+    uint64_t beginAudioAuditionSync() const { return _auditionEpoch.load(std::memory_order_acquire); }
+    void endAudioAuditionSync(uint64_t prePrepEpoch);
 
     // Gain (dB) added to the voices of a channel (-1 to MAX_CHANNEL), 0 by default: the voices playing reach it
     // progressively
@@ -202,6 +207,9 @@ private:
     VoiceList _voices;
     SynthBuses _buses;
     std::atomic<int> _sampleVoiceTokenCounter;
+    std::atomic<bool> _hasActiveAudition{false};
+    std::atomic<uint64_t> _auditionEpoch{0};
+    std::atomic<uint64_t> _auditionStateEpoch{0};
     std::recursive_mutex _voicesMutex;
     int _noteId; // Shared by the voices started by a key
 

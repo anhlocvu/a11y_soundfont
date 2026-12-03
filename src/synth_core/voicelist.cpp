@@ -382,6 +382,23 @@ void VoiceList::prepareComputation()
     _currentIndex.store(first, std::memory_order_release);
 }
 
+bool VoiceList::hasActiveRunningVoicesOnAudioThread(int channel) const
+{
+    const int first = _firstRunningIndex.load(std::memory_order_relaxed);
+    const int last = _lastRunningIndex.load(std::memory_order_relaxed);
+    for (int index = first; index != last; index = (index + 1) & _indexMask)
+    {
+        Voice * voice = _voices[index];
+        if (voice == nullptr)
+            continue;
+        if (channel != -2 && voice->getParam()->getChannel() != channel)
+            continue;
+        if (!voice->isFinished() && !voice->isInRelease() && !voice->isFadingOut())
+            return true;
+    }
+    return false;
+}
+
 void VoiceList::fadeOutNotes(int first, int last, int voiceCount)
 {
     // Lowest and highest keys held on each channel (-1 for the editor, then 0 to MAX_CHANNEL)

@@ -157,6 +157,12 @@ int SynthCore::playSample(int sf2Id, int sampleIndex, int channel, int key, int 
 
     // Prepared voices are now ready to be computed
     _voices.addPreparedVoices();
+    if (channel == -1 && playingToken >= 0)
+    {
+        _auditionEpoch.fetch_add(1, std::memory_order_acq_rel);
+        _hasActiveAudition.store(true, std::memory_order_release);
+        _auditionStateEpoch.fetch_add(1, std::memory_order_release);
+    }
 
     return playingToken;
 }
@@ -184,6 +190,12 @@ void SynthCore::playInstrument(int sf2Id, int instrumentIndex, int channel, int 
 
     // Prepared voices are now ready to be computed
     _voices.addPreparedVoices();
+    if (channel == -1)
+    {
+        _auditionEpoch.fetch_add(1, std::memory_order_acq_rel);
+        _hasActiveAudition.store(true, std::memory_order_release);
+        _auditionStateEpoch.fetch_add(1, std::memory_order_release);
+    }
 }
 
 void SynthCore::playPreset(int sf2Id, int presetIndex, int channel, int key, int velocity)
@@ -209,6 +221,12 @@ void SynthCore::playPreset(int sf2Id, int presetIndex, int channel, int key, int
 
     // Prepared voices are now ready to be computed
     _voices.addPreparedVoices();
+    if (channel == -1)
+    {
+        _auditionEpoch.fetch_add(1, std::memory_order_acq_rel);
+        _hasActiveAudition.store(true, std::memory_order_release);
+        _auditionStateEpoch.fetch_add(1, std::memory_order_release);
+    }
 }
 
 void SynthCore::playPresetLegato(int sf2Id, int presetIndex, int channel, int previousKey, int key, int velocity,
@@ -489,6 +507,13 @@ void SynthCore::releaseVoices(int sf2Id, int presetId, int channel, int key, boo
 
         voice->release(fast);
     }
+
+    if ((channel == -2 || channel == -1) && sf2Id == -1 && presetId == -1 && key == -2)
+    {
+        _auditionEpoch.fetch_add(1, std::memory_order_acq_rel);
+        _hasActiveAudition.store(false, std::memory_order_release);
+        _auditionStateEpoch.fetch_add(1, std::memory_order_release);
+    }
 }
 
 void SynthCore::stop(bool allChannels, bool fast)
@@ -502,6 +527,9 @@ void SynthCore::stopImmediate()
     std::lock_guard<std::recursive_mutex> lock(_voicesMutex);
     _voices.clearAll();
     _outputAvailable = 0;
+    _auditionEpoch.fetch_add(1, std::memory_order_acq_rel);
+    _hasActiveAudition.store(false, std::memory_order_release);
+    _auditionStateEpoch.fetch_add(1, std::memory_order_release);
 }
 
 bool SynthCore::hasVoices(int sf2Id)
@@ -515,6 +543,18 @@ bool SynthCore::hasVoices(int sf2Id)
         if ((i < count1 ? voices1[i] : voices2[i - count1])->getParam()->getSf2Id() == sf2Id)
             return true;
     return false;
+}
+
+void SynthCore::endAudioAuditionSync(uint64_t prePrepEpoch)
+{
+    if (!_hasActiveAudition.load(std::memory_order_acquire))
+        return;
+    if (!_voices.hasActiveRunningVoicesOnAudioThread(-1) &&
+        _auditionEpoch.load(std::memory_order_acquire) == prePrepEpoch)
+    {
+        _hasActiveAudition.store(false, std::memory_order_release);
+        _auditionStateEpoch.fetch_add(1, std::memory_order_release);
+    }
 }
 
 void SynthCore::setChannelGain(int channel, float gain)
@@ -913,7 +953,9 @@ void SynthCore::renderExact(const Outputs &outputs, uint32_t len)
 void SynthCore::renderFrames(const Outputs &outputs, uint32_t position, uint32_t len)
 {
     // Include the voices added and remove the voices that are finished (or fade out some of them)
+    const uint64_t prePrepEpoch = beginAudioAuditionSync();
     _voices.prepareComputation();
+    endAudioAuditionSync(prePrepEpoch);
 
     // Mix the voices, which compute their chunks when needed
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
@@ -983,7 +1025,9 @@ void SynthCore::renderFrames(const Outputs &outputs, uint32_t position, uint32_t
 void SynthCore::renderChunks(uint32_t len)
 {
     // Include the voices added and remove the voices that are finished (or fade out some of them)
+    const uint64_t prePrepEpoch = beginAudioAuditionSync();
     _voices.prepareComputation();
+    endAudioAuditionSync(prePrepEpoch);
 
     // Compute all voices
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();

@@ -14,12 +14,15 @@
 #include "output/abstractoutput.h"
 #include "output/outputfactory.h"
 #include "qwerty_mapper.h"
+#include "sample_editor.h"
 #include "settings_dialog.h"
 #include "soundfont.h"
 #include "soundfont_panel.h"
 #include "soundfonts.h"
+#include "soundfont_tree.h"
 #include "synth.h"
 #include "utils.h"
+#include <wx/weakref.h>
 #include <algorithm>
 #include <array>
 #include <filesystem>
@@ -86,6 +89,15 @@ MainFrame::MainFrame() :
     _sm->addListener(this);
     _conf->addListener(this);
 
+    _auditionPollTimer.SetOwner(this);
+    Bind(wxEVT_TIMER, [this](wxTimerEvent &) {
+        if (_isClosing || _synth == nullptr)
+            return;
+        const uint64_t epoch = _synth->auditionStateEpoch();
+        if (epoch != _lastAuditionEpoch || (!_synth->isAuditionPlaying() && _activeAuditionId.typeElement != elementUnknown))
+            syncAuditionUiState();
+    }, _auditionPollTimer.GetId());
+
     applyAudioAndSynthConfig();
 
     _tabs->Bind(wxEVT_NOTEBOOK_PAGE_CHANGED, [this](wxBookCtrlEvent &) {
@@ -116,7 +128,13 @@ MainFrame::MainFrame() :
             _initialFocusApplied = true;
             wxWindow * cur = wxWindow::FindFocus();
             if (cur == nullptr || cur == this)
-                CallAfter([this]() { focusInitialPane(); });
+            {
+                wxWeakRef<MainFrame> weakSelf(this);
+                CallAfter([weakSelf]() {
+                    if (weakSelf != nullptr)
+                        weakSelf->focusInitialPane();
+                });
+            }
         }
         ev.Skip();
     });
@@ -129,22 +147,27 @@ MainFrame::MainFrame() :
 MainFrame::~MainFrame()
 {
     _isClosing = true;
+    _auditionPollTimer.Stop();
     if (_sm != nullptr)
         _sm->removeListener(this);
     if (_conf != nullptr)
         _conf->removeListener(this);
 
-    // Destroy child UI panels BEFORE killing SoundfontManager/TreeModel and audio singletons
-    if (_tabs != nullptr)
-        _tabs->DeleteAllPages();
-    DestroyChildren();
-
+    // Halt audio, MIDI, and synth BEFORE destroying child UI panels/tabs
     if (_audioDevice != nullptr)
         _audioDevice->stopAudio();
     if (_midiDevice != nullptr)
         _midiDevice->closeMidiPort();
     if (_synth != nullptr)
+    {
+        _synth->setSampleFinishedCallback(nullptr);
         _synth->stopImmediate();
+    }
+
+    // Destroy child UI panels BEFORE killing SoundfontManager/TreeModel and audio singletons
+    if (_tabs != nullptr)
+        _tabs->DeleteAllPages();
+    DestroyChildren();
 
     _audioDevice.reset();
     _midiDevice.reset();
@@ -383,6 +406,8 @@ void MainFrame::onCloseTab(wxCommandEvent &)
 
     if (_synth != nullptr)
         _synth->stopImmediate();
+    _activeAuditionId = EltID(elementUnknown);
+    syncAuditionUiState();
     _sm->remove(EltID(elementSf2, sf2Idx));
 }
 
@@ -517,25 +542,102 @@ void MainFrame::onToggleQwerty(bool enabled)
     announceStatus(enabled ? "Live QWERTY piano audition enabled." : "Live QWERTY piano audition disabled.");
 }
 
+void MainFrame::syncAuditionUiState()
+{
+    const bool playing = (_synth != nullptr && _synth->isAuditionPlaying());
+    if (_synth != nullptr)
+        _lastAuditionEpoch = _synth->auditionStateEpoch();
+
+    if (!playing)
+    {
+        _activeAuditionId = EltID(elementUnknown);
+        if (_auditionPollTimer.IsRunning())
+            _auditionPollTimer.Stop();
+    }
+    else if (!_auditionPollTimer.IsRunning())
+    {
+        _auditionPollTimer.Start(100);
+    }
+
+    if (_auditionBar != nullptr)
+        _auditionBar->setReferencePlaying(playing);
+
+    if (_tabs != nullptr)
+    {
+        for (size_t i = 0; i < _tabs->GetPageCount(); ++i)
+        {
+            if (auto * p = dynamic_cast<SoundfontPanel *>(_tabs->GetPage(i)))
+            {
+                if (SampleEditorPanel * ed = p->sampleEditor())
+                    ed->refreshAuditionState(_activeAuditionId);
+            }
+        }
+    }
+}
+
+void MainFrame::toggleAuditionForElement(const EltID &id, bool stereoGroup, int key, int velocity,
+                                         const wxString &playingAnnouncement)
+{
+    if (_synth == nullptr)
+        return;
+
+    if (_synth->isAuditionPlaying() && _activeAuditionId == id)
+    {
+        _synth->stop(true, true);
+        _activeAuditionId = EltID(elementUnknown);
+        syncAuditionUiState();
+        announceStatus("Playback stopped.");
+        return;
+    }
+
+    _synth->stop(true, true);
+    _synth->setStereo(stereoGroup);
+    EltID idCopy = id;
+    if (id.typeElement == elementSmpl && _sm != nullptr && _sm->isValid(idCopy))
+    {
+        Sound * sound = _sm->getSound(id);
+        const bool hasLoop = sound != nullptr &&
+                             sound->getUInt32(champ_dwEndLoop) > sound->getUInt32(champ_dwStartLoop);
+        _synth->setLoopEnabled(hasLoop);
+    }
+    _activeAuditionId = id;
+    _synth->play(id, -1, key, velocity);
+    syncAuditionUiState();
+    announceStatus(playingAnnouncement);
+}
+
 void MainFrame::onPlayReferenceNote()
 {
     SoundfontPanel * p = activePanel();
     if (p == nullptr || _synth == nullptr)
         return;
+
     const EltID id = p->selectedId();
-    if (id.typeElement != elementSmpl && id.typeElement != elementInst &&
-        id.typeElement != elementInstSmpl && id.typeElement != elementPrst &&
-        id.typeElement != elementPrstInst)
+    const bool isPlayable = (id.typeElement == elementSmpl || id.typeElement == elementInst ||
+                             id.typeElement == elementInstSmpl || id.typeElement == elementPrst ||
+                             id.typeElement == elementPrstInst);
+    if (!isPlayable)
     {
+        if (_synth->isAuditionPlaying())
+        {
+            _synth->stop(true, true);
+            _activeAuditionId = EltID(elementUnknown);
+            syncAuditionUiState();
+            announceStatus("Playback stopped.");
+            return;
+        }
         announceStatus("Select a Sample, Instrument, Preset, or Zone to audition.");
         return;
     }
+
     const int midiNote = std::clamp((_qwerty->baseOctave() + 1) * 12, 0, 127);
     const int playKey = (id.typeElement == elementSmpl) ? -1 : midiNote;
-    _synth->stop(true, true);
-    _synth->play(id, -1, playKey, _qwerty->velocity());
-    announceStatus(wxString::Format("Playing reference note %s.",
-                                    A11y::toWx(KeyNameManager::getInstance()->getKeyName(midiNote))));
+    const bool stereoGroup = (p->treePanel() != nullptr && p->treePanel()->isStereoGroupSelected());
+    const wxString msg = (id.typeElement == elementSmpl)
+        ? (stereoGroup ? wxString("Auditioning stereo sample.") : wxString("Auditioning sample."))
+        : wxString::Format("Playing reference note %s.",
+                           A11y::toWx(KeyNameManager::getInstance()->getKeyName(midiNote)));
+    toggleAuditionForElement(id, stereoGroup, playKey, _qwerty->velocity(), msg);
 }
 
 void MainFrame::onPanic()
@@ -544,6 +646,8 @@ void MainFrame::onPanic()
         _qwerty->releaseAllQwertyNotes();
     if (_synth != nullptr)
         _synth->stop(true, true);
+    _activeAuditionId = EltID(elementUnknown);
+    syncAuditionUiState();
     announceStatus("All notes off.");
 }
 
@@ -630,7 +734,16 @@ void MainFrame::onSoundfontLoaded(int indexSf2)
                 _synth->setMidiTarget(id);
         },
         [this](const wxString &msg) { announceStatus(msg); },
-        [this]() { onCyclePane(true); });
+        [this]() { onCyclePane(true); },
+        [this](const EltID &id, bool stereoGroup) {
+            const int key = (id.typeElement == elementSmpl) ? -1 : 60;
+            toggleAuditionForElement(id, stereoGroup, key, _qwerty ? _qwerty->velocity() : 100,
+                                     stereoGroup ? "Auditioning stereo sample." : "Auditioning selected element.");
+        },
+        [this](const EltID &id) {
+            _activeAuditionId = id;
+            syncAuditionUiState();
+        });
 
     std::string title = _sm->getQstr(sfId, champ_name);
     if (title.empty())

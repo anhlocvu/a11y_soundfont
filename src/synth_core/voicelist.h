@@ -79,6 +79,8 @@ public:
     void endComputation();
     void prepareComputation();
     Voice * getNextVoiceToCompute();
+    /// Audio-thread-only check over [firstRunning .. lastRunning) immediately after prepareComputation().
+    bool hasActiveRunningVoicesOnAudioThread(int channel) const;
 
 private:
     struct ExclusiveClassCloseCommand

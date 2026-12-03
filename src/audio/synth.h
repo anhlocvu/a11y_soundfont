@@ -64,6 +64,10 @@ public:
     /// Synchronously halt and clear all active/pending voices under render lock before modifying or deleting soundfont data.
     void stopImmediate();
     bool hasVoices(int sf2Id);
+    /// True if GUI audition voices (channel -1) are currently active (lock-free).
+    bool isAuditionPlaying() const;
+    /// Lock-free epoch incremented whenever GUI audition state changes.
+    uint64_t auditionStateEpoch() const;
 
     // Sample preview options
     void setSampleGain(double gainDb);

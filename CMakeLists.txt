@@ -50,6 +50,7 @@ add_library(a11y_sf_core_base STATIC
     src/core/coresettings.cpp
     src/core/duplicator.cpp
     src/core/solomanager.cpp
+    src/core/soundfontbinder.cpp
     src/core/soundfontmanager.cpp
     src/core/utils.cpp
     src/core/model/division.cpp

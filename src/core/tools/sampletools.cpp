@@ -7,6 +7,7 @@
 #include "soundfontmanager.h"
 #include "sampleutils.h"
 #include "sampletrimming.h"
+#include "soundanalyzer.h"
 #include "attribute.h"
 #include "utils.h"
 #include <algorithm>
@@ -103,81 +104,6 @@ void mergeInstrumentDivisions(SoundfontManager *sm, EltID idDivLeft, EltID idDiv
     mergeSplitAttr(sm, idDivLeft, idDivRight, champ_fineTune, champ_coarseTune, 100);
 
     sm->remove(idDivRight);
-}
-
-bool isSeparatorChar(char ch)
-{
-    return ch == ' ' || ch == '\t' || ch == '_' || ch == '-' || ch == '.';
-}
-
-bool isOpenBracket(char ch)
-{
-    return ch == '(' || ch == '[' || ch == '{';
-}
-
-bool isCloseBracket(char ch)
-{
-    return ch == ')' || ch == ']' || ch == '}';
-}
-
-std::string deriveMonoName(const std::string &leftName, const std::string &rightName)
-{
-    static const char *const leftMarks[] = {"left", "l", "right", "r"};
-    static const char *const rightMarks[] = {"right", "r", "left", "l"};
-
-    std::string leftLower = Utils::toLowerAscii(leftName);
-    std::string rightLower = Utils::toLowerAscii(rightName);
-
-    for (int pos = static_cast<int>(leftName.size()) - 1; pos >= 0; --pos)
-    {
-        size_t upos = static_cast<size_t>(pos);
-        for (int i = 0; i < 4; ++i)
-        {
-            std::string lm = leftMarks[i];
-            std::string rm = rightMarks[i];
-            if (upos + lm.size() > leftName.size() || upos + rm.size() > rightName.size())
-                continue;
-
-            std::string before = leftName.substr(0, upos);
-            std::string after = leftName.substr(upos + lm.size());
-            if (leftLower.compare(upos, lm.size(), lm) != 0 ||
-                rightLower.compare(upos, rm.size(), rm) != 0 ||
-                rightName.substr(0, upos) != before ||
-                rightName.substr(upos + rm.size()) != after)
-                continue;
-
-            // Strip matching surrounding brackets
-            size_t trimmedBefore = before.size();
-            while (trimmedBefore > 0 && (before[trimmedBefore - 1] == ' ' || before[trimmedBefore - 1] == '\t'))
-                --trimmedBefore;
-            size_t trimmedAfter = 0;
-            while (trimmedAfter < after.size() && (after[trimmedAfter] == ' ' || after[trimmedAfter] == '\t'))
-                ++trimmedAfter;
-            if (trimmedBefore > 0 && trimmedAfter < after.size() &&
-                isOpenBracket(before[trimmedBefore - 1]) && isCloseBracket(after[trimmedAfter]))
-            {
-                before.resize(trimmedBefore - 1);
-                after.erase(0, trimmedAfter + 1);
-            }
-
-            // Strip redundant separators
-            if (after.empty())
-            {
-                while (!before.empty() && isSeparatorChar(before.back()))
-                    before.pop_back();
-            }
-            else if (before.empty() || isSeparatorChar(before.back()))
-            {
-                while (!after.empty() && isSeparatorChar(after.front()))
-                    after.erase(after.begin());
-            }
-
-            std::string merged = Utils::trim(before + after);
-            if (!merged.empty())
-                return merged;
-        }
-    }
-    return leftName;
 }
 
 std::string stripStereoCharsForMatch(const std::string &name)
@@ -376,6 +302,138 @@ ToolResult ToolAutoLoop::run(SoundfontManager *sm, const IdList &ids, const Tool
         msg += ".";
     }
     return {true, loopedCount > 0, msg};
+}
+
+// ---- ToolAutoTune ----
+
+namespace {
+
+bool detectSamplePitch(SoundfontManager *sm, const EltID &id, int &outKey, int &outCorrection, float &outConfidence)
+{
+    outKey = -1;
+    outCorrection = 0;
+    outConfidence = -1.0f;
+    const std::vector<float> data = sm->getDataFloat(id);
+    if (data.empty())
+        return false;
+
+    const uint32_t rate = std::max<uint32_t>(8000, sm->get(id, champ_dwSampleRate).dwValue);
+    const uint32_t startLoop = sm->get(id, champ_dwStartLoop).dwValue;
+    const uint32_t endLoop = sm->get(id, champ_dwEndLoop).dwValue;
+    std::vector<float> spectrum;
+    int spectrumMax = -1;
+    SoundAnalyzer::computePeaks(data, rate, startLoop, endLoop, spectrum, spectrumMax,
+                                &outKey, &outCorrection, &outConfidence);
+    if (outKey < 0 || outKey > 127 || outConfidence <= 0.0f)
+        return false;
+    outCorrection = std::clamp(outCorrection, -99, 99);
+    return true;
+}
+
+bool applyPitchToSample(SoundfontManager *sm, const EltID &id, int key, int correction)
+{
+    bool changed = false;
+    if (sm->get(id, champ_byOriginalPitch).bValue != static_cast<uint8_t>(key))
+    {
+        AttributeValue val{};
+        val.bValue = static_cast<uint8_t>(key);
+        sm->set(id, champ_byOriginalPitch, val);
+        changed = true;
+    }
+    if (sm->get(id, champ_chPitchCorrection).cValue != static_cast<int8_t>(correction))
+    {
+        AttributeValue val{};
+        val.cValue = static_cast<int8_t>(correction);
+        sm->set(id, champ_chPitchCorrection, val);
+        changed = true;
+    }
+    return changed;
+}
+
+} // namespace
+
+ToolResult ToolAutoTune::run(SoundfontManager *sm, const IdList &ids, const ToolParamValues &)
+{
+    if (!isCompatible(ids))
+        return {false, false, "Select one or more samples first."};
+
+    IdList expanded = expandLinkedSamples(sm, ids);
+    std::set<int> processed;
+    int detectedCount = 0;
+    bool anyModified = false;
+    int lastKey = -1;
+    int lastCorrection = 0;
+    std::vector<std::string> failedNames;
+
+    for (const EltID &id : expanded)
+    {
+        if (processed.count(id.indexElt))
+            continue;
+        processed.insert(id.indexElt);
+
+        EltID id2 = id;
+        bool withLink = false;
+        if (getLinkedSample(sm, id, id2) && expanded.contains(id2))
+        {
+            withLink = true;
+            processed.insert(id2.indexElt);
+        }
+
+        int key1 = -1, corr1 = 0;
+        float conf1 = -1.0f;
+        const bool ok1 = detectSamplePitch(sm, id, key1, corr1, conf1);
+
+        int key2 = -1, corr2 = 0;
+        float conf2 = -1.0f;
+        const bool ok2 = withLink && detectSamplePitch(sm, id2, key2, corr2, conf2);
+
+        int chosenKey = ok1 ? key1 : -1;
+        int chosenCorr = ok1 ? corr1 : 0;
+        if (ok2 && (!ok1 || conf2 > conf1))
+        {
+            chosenKey = key2;
+            chosenCorr = corr2;
+        }
+
+        if (chosenKey < 0)
+        {
+            failedNames.push_back(sm->getQstr(id, champ_name));
+            if (withLink)
+                failedNames.push_back(sm->getQstr(id2, champ_name));
+            continue;
+        }
+
+        anyModified |= applyPitchToSample(sm, id, chosenKey, chosenCorr);
+        ++detectedCount;
+        if (withLink)
+        {
+            anyModified |= applyPitchToSample(sm, id2, chosenKey, chosenCorr);
+            ++detectedCount;
+        }
+        lastKey = chosenKey;
+        lastCorrection = chosenCorr;
+    }
+
+    if (detectedCount == 0)
+        return {false, false, "Could not detect a clear pitch for the selected sample(s)."};
+
+    std::string msg;
+    if (detectedCount <= 2 && lastKey >= 0)
+    {
+        static const char *const kNoteNames[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+        const std::string keyName = std::string(kNoteNames[lastKey % 12]) + std::to_string((lastKey / 12) - 1);
+        msg = "Auto-tuned pitch: Root Key " + keyName + " (" + std::to_string(lastKey) + "), Correction " +
+              (lastCorrection >= 0 ? "+" : "") + std::to_string(lastCorrection) + " cents.";
+    }
+    else
+    {
+        msg = "Auto-tuned pitch for " + std::to_string(detectedCount) + " sample(s).";
+    }
+    if (!failedNames.empty())
+    {
+        msg += " No clear pitch for " + std::to_string(failedNames.size()) + " sample(s).";
+    }
+    return {true, anyModified, msg};
 }
 
 // ---- ToolTrim ----
@@ -801,7 +859,7 @@ ToolResult ToolMonoConversion::run(SoundfontManager *sm, const IdList &ids, cons
 
         EltID idKept = (mode == 4 ? idRight : idLeft);
         EltID idRemoved = (mode == 4 ? idLeft : idRight);
-        std::string monoName = deriveMonoName(sm->getQstr(idLeft, champ_name), sm->getQstr(idRight, champ_name));
+        std::string monoName = SampleUtils::deriveStereoBaseName(sm->getQstr(idLeft, champ_name), sm->getQstr(idRight, champ_name));
 
         if (mode < 3)
         {
@@ -1006,6 +1064,7 @@ ToolResult ToolUnlinkStereo::run(SoundfontManager *sm, const IdList &ids, const 
 void registerSampleTools(std::vector<std::unique_ptr<ITool>> &out)
 {
     out.push_back(std::make_unique<ToolAutoLoop>());
+    out.push_back(std::make_unique<ToolAutoTune>());
     out.push_back(std::make_unique<ToolTrim>());
     out.push_back(std::make_unique<ToolChangeVolume>());
     out.push_back(std::make_unique<ToolLoopCrossfade>());

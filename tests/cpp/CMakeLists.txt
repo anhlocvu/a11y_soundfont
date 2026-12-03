@@ -6,6 +6,7 @@ add_executable(a11y_sf_tests
     test_extra_formats.cpp
     test_tools.cpp
     test_audition.cpp
+    test_batch_binding.cpp
 )
 
 target_include_directories(a11y_sf_tests PRIVATE

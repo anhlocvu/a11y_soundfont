@@ -7,6 +7,7 @@
 #define SOUNDFONT_PANEL_H
 
 #include "eltid.h"
+#include "idlist.h"
 #include <wx/splitter.h>
 #include <wx/wx.h>
 #include <functional>
@@ -27,13 +28,17 @@ public:
                    int sf2Index,
                    std::function<void(const EltID &)> onSelectionChanged,
                    std::function<void(const wxString &)> onAnnounce,
-                   std::function<void()> onRequestCycleNextPane);
+                   std::function<void()> onRequestCycleNextPane,
+                   std::function<void(const EltID &, bool)> onActivateAudition = nullptr,
+                   std::function<void(const EltID &)> onAuditionStateChanged = nullptr);
 
     int sf2Index() const { return _sf2Index; }
     SoundfontTreePanel * treePanel() const { return _treePanel; }
+    SampleEditorPanel * sampleEditor() const { return _samplePanel; }
     EltID selectedId() const;
+    IdList selectedIds() const;
 
-    void refreshAll(const EltID &preferId = EltID(elementUnknown));
+    void refreshAll(const EltID &preferId = EltID(elementUnknown), bool preferStereoGroup = false);
     void focusTreePane();
     void focusEditorPane();
     bool isTreeFocused() const;
@@ -62,6 +67,8 @@ private:
     std::function<void(const EltID &)> _onSelectionChanged;
     std::function<void(const wxString &)> _onAnnounce;
     std::function<void()> _onRequestCycleNextPane;
+    std::function<void(const EltID &, bool)> _onActivateAudition;
+    std::function<void(const EltID &)> _onAuditionStateChanged;
 
     wxSplitterWindow * _splitter = nullptr;
     SoundfontTreePanel * _treePanel = nullptr;

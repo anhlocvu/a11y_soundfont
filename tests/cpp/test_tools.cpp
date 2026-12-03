@@ -246,3 +246,71 @@ TEST_CASE("Instrument, preset, and maintenance batch tools") {
     CHECK(sm->getSiblings(EltID(elementInst, sf.sf2Idx)).size() == 1);
     CHECK(sm->getSiblings(EltID(elementSmpl, sf.sf2Idx)).size() == 2);
 }
+
+TEST_CASE("SampleUtils::deriveStereoBaseName and ToolAutoTune") {
+    CHECK(SampleUtils::deriveStereoBaseName("snare_L", "snare_R") == "snare");
+    CHECK(SampleUtils::deriveStereoBaseName("Piano (L)", "Piano (R)") == "Piano");
+    CHECK(SampleUtils::deriveStereoBaseName("KickLeft", "KickRight") == "Kick");
+
+    SoundfontGuard sf("AutoTuneTest");
+    ToolRegistry reg;
+    SoundfontManager *sm = sf.sm;
+    REQUIRE(reg.findById("auto_tune") != nullptr);
+
+    SUBCASE("Auto-tunes 440 Hz and 445 Hz mono samples") {
+        EltID s440 = addSample(sm, sf.sf2Idx, "Sine440", makeSine(44100, 440.0, 44100, 0.5f), 44100, 60);
+        AttributeValue corr{};
+        corr.cValue = 17;
+        sm->set(s440, champ_chPitchCorrection, corr);
+        sm->endEditing("fixture");
+
+        ToolResult res440 = reg.runTool("auto_tune", sm, IdList(s440), ToolParamValues{});
+        CHECK(res440.success);
+        CHECK(res440.modified);
+        CHECK(sm->get(s440, champ_byOriginalPitch).bValue == 69);
+        CHECK(sm->get(s440, champ_chPitchCorrection).cValue == 0);
+
+        EltID s445 = addSample(sm, sf.sf2Idx, "Sine445", makeSine(44100, 445.0, 44100, 0.5f), 44100, 60);
+        ToolResult res445 = reg.runTool("auto_tune", sm, IdList(s445), ToolParamValues{});
+        CHECK(res445.success);
+        CHECK(res445.modified);
+        CHECK(sm->get(s445, champ_byOriginalPitch).bValue == 69);
+        CHECK(std::abs(static_cast<int>(sm->get(s445, champ_chPitchCorrection).cValue) - (-20)) <= 2);
+    }
+
+    SUBCASE("Auto-tunes linked stereo pair identically in one undoable step") {
+        EltID sL = addSample(sm, sf.sf2Idx, "Pad_L", makeSine(44100, 261.6256, 44100, 0.6f), 44100, 48);
+        EltID sR = addSample(sm, sf.sf2Idx, "Pad_R", makeSine(44100, 261.6256, 44100, 0.2f), 44100, 48);
+        AttributeValue val{};
+        val.sfLinkValue = leftSample;
+        sm->set(sL, champ_sfSampleType, val);
+        val.wValue = static_cast<uint16_t>(sR.indexElt);
+        sm->set(sL, champ_wSampleLink, val);
+        val.sfLinkValue = rightSample;
+        sm->set(sR, champ_sfSampleType, val);
+        val.wValue = static_cast<uint16_t>(sL.indexElt);
+        sm->set(sR, champ_wSampleLink, val);
+        sm->endEditing("fixture");
+
+        ToolResult res = reg.runTool("auto_tune", sm, IdList(sL), ToolParamValues{});
+        CHECK(res.success);
+        CHECK(res.modified);
+        CHECK(sm->get(sL, champ_byOriginalPitch).bValue == 60);
+        CHECK(sm->get(sR, champ_byOriginalPitch).bValue == 60);
+        CHECK(sm->get(sL, champ_chPitchCorrection).cValue == sm->get(sR, champ_chPitchCorrection).cValue);
+
+        sm->undo(sf.sf2Idx);
+        CHECK(sm->get(sL, champ_byOriginalPitch).bValue == 48);
+        CHECK(sm->get(sR, champ_byOriginalPitch).bValue == 48);
+    }
+
+    SUBCASE("Silent or unpitched sample leaves metadata unchanged") {
+        std::vector<float> silent(4410, 0.0f);
+        EltID sSilent = addSample(sm, sf.sf2Idx, "Silent", silent, 44100, 62);
+        sm->endEditing("fixture");
+
+        ToolResult res = reg.runTool("auto_tune", sm, IdList(sSilent), ToolParamValues{});
+        CHECK_FALSE(res.modified);
+        CHECK(sm->get(sSilent, champ_byOriginalPitch).bValue == 62);
+    }
+}

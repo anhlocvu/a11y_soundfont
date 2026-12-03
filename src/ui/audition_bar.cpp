@@ -5,6 +5,7 @@
 
 #include "audition_bar.h"
 #include "a11y_helpers.h"
+#include <wx/weakref.h>
 #include <wx/wrapsizer.h>
 #include <algorithm>
 
@@ -63,8 +64,32 @@ AuditionBar::AuditionBar(wxWindow * parent,
     row->Add(_btnCalib, 0, wxALIGN_CENTER_VERTICAL);
 
     auto * outer = new wxBoxSizer(wxVERTICAL);
-    outer->Add(row, 0, wxALL | wxEXPAND, 6);
+    outer->Add(row, 1, wxALL | wxEXPAND, 6);
     SetSizer(outer);
+    const int minRowH = std::max(_btnPlayRef->GetBestSize().GetHeight(),
+                                 _spinOctave->GetBestSize().GetHeight()) + 14;
+    SetMinSize(wxSize(-1, minRowH));
+
+    Bind(wxEVT_SIZE, [this, row](wxSizeEvent &ev) {
+        ev.Skip();
+        const int availW = ev.GetSize().GetWidth() - 12;
+        if (availW > 0 && row->InformFirstDirection(wxHORIZONTAL, availW, -1))
+        {
+            const int neededH = row->CalcMin().GetHeight() + 12;
+            if (neededH > 0 && GetMinSize().GetHeight() != neededH)
+            {
+                SetMinSize(wxSize(-1, neededH));
+                if (wxWindow * parent = GetParent())
+                {
+                    wxWeakRef<wxWindow> weakParent(parent);
+                    CallAfter([weakParent]() {
+                        if (weakParent != nullptr)
+                            weakParent->Layout();
+                    });
+                }
+            }
+        }
+    });
 
     _chkQwerty->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent &) {
         if (_onToggleQwerty)
@@ -108,6 +133,23 @@ void AuditionBar::setVelocity(int velocity)
 {
     if (_spinVelocity != nullptr)
         _spinVelocity->SetValue(std::clamp(velocity, 1, 127));
+}
+
+void AuditionBar::setReferencePlaying(bool playing)
+{
+    if (_btnPlayRef == nullptr)
+        return;
+    if (playing)
+    {
+        _btnPlayRef->SetLabel("Stop &Reference Note (F9)");
+        A11y::setAccessibleName(_btnPlayRef, "Stop Reference Note (F9)");
+    }
+    else
+    {
+        _btnPlayRef->SetLabel("Play &Reference Note (F9)");
+        A11y::setAccessibleName(_btnPlayRef, "Play Reference Note (F9)");
+    }
+    Layout();
 }
 
 void AuditionBar::focusPrimaryControl()

@@ -28,6 +28,7 @@ public:
     void setQwertyEnabled(bool enabled);
     void setOctave(int octave);
     void setVelocity(int velocity);
+    void setReferencePlaying(bool playing);
     void focusPrimaryControl();
 
 private:

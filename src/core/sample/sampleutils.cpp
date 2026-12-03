@@ -1586,3 +1586,71 @@ std::vector<uint8_t> SampleUtils::compressSample(int16_t* data16, uint32_t sampl
 
     return obuf;
 }
+
+std::string SampleUtils::deriveStereoBaseName(const std::string &leftName, const std::string &rightName)
+{
+    auto isSep = [](char ch) {
+        return ch == ' ' || ch == '\t' || ch == '_' || ch == '-' || ch == '.';
+    };
+    auto isOpen = [](char ch) {
+        return ch == '(' || ch == '[' || ch == '{';
+    };
+    auto isClose = [](char ch) {
+        return ch == ')' || ch == ']' || ch == '}';
+    };
+
+    static const char *const leftMarks[] = {"left", "l", "right", "r"};
+    static const char *const rightMarks[] = {"right", "r", "left", "l"};
+
+    const std::string leftLower = Utils::toLowerAscii(leftName);
+    const std::string rightLower = Utils::toLowerAscii(rightName);
+
+    for (int pos = static_cast<int>(leftName.size()) - 1; pos >= 0; --pos)
+    {
+        const size_t upos = static_cast<size_t>(pos);
+        for (int i = 0; i < 4; ++i)
+        {
+            const std::string lm = leftMarks[i];
+            const std::string rm = rightMarks[i];
+            if (upos + lm.size() > leftName.size() || upos + rm.size() > rightName.size())
+                continue;
+
+            std::string before = leftName.substr(0, upos);
+            std::string after = leftName.substr(upos + lm.size());
+            if (leftLower.compare(upos, lm.size(), lm) != 0 ||
+                rightLower.compare(upos, rm.size(), rm) != 0 ||
+                rightName.substr(0, upos) != before ||
+                rightName.substr(upos + rm.size()) != after)
+                continue;
+
+            size_t trimmedBefore = before.size();
+            while (trimmedBefore > 0 && (before[trimmedBefore - 1] == ' ' || before[trimmedBefore - 1] == '\t'))
+                --trimmedBefore;
+            size_t trimmedAfter = 0;
+            while (trimmedAfter < after.size() && (after[trimmedAfter] == ' ' || after[trimmedAfter] == '\t'))
+                ++trimmedAfter;
+            if (trimmedBefore > 0 && trimmedAfter < after.size() &&
+                isOpen(before[trimmedBefore - 1]) && isClose(after[trimmedAfter]))
+            {
+                before.resize(trimmedBefore - 1);
+                after.erase(0, trimmedAfter + 1);
+            }
+
+            if (after.empty())
+            {
+                while (!before.empty() && isSep(before.back()))
+                    before.pop_back();
+            }
+            else if (before.empty() || isSep(before.back()))
+            {
+                while (!after.empty() && isSep(after.front()))
+                    after.erase(after.begin());
+            }
+
+            std::string merged = Utils::trim(before + after);
+            if (!merged.empty())
+                return merged;
+        }
+    }
+    return leftName;
+}

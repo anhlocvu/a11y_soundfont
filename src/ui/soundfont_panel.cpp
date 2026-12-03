@@ -11,6 +11,7 @@
 #include "sample_editor.h"
 #include "smpl.h"
 #include "soundfont.h"
+#include "soundfontbinder.h"
 #include "soundfontmanager.h"
 #include "soundfonts.h"
 #include "soundfont_tree.h"
@@ -28,7 +29,9 @@ SoundfontPanel::SoundfontPanel(wxWindow * parent,
                                int sf2Index,
                                std::function<void(const EltID &)> onSelectionChanged,
                                std::function<void(const wxString &)> onAnnounce,
-                               std::function<void()> onRequestCycleNextPane) :
+                               std::function<void()> onRequestCycleNextPane,
+                               std::function<void(const EltID &, bool)> onActivateAudition,
+                               std::function<void(const EltID &)> onAuditionStateChanged) :
     wxPanel(parent, wxID_ANY),
     _sm(sm),
     _synth(synth),
@@ -36,6 +39,8 @@ SoundfontPanel::SoundfontPanel(wxWindow * parent,
     _onSelectionChanged(std::move(onSelectionChanged)),
     _onAnnounce(std::move(onAnnounce)),
     _onRequestCycleNextPane(std::move(onRequestCycleNextPane)),
+    _onActivateAudition(std::move(onActivateAudition)),
+    _onAuditionStateChanged(std::move(onAuditionStateChanged)),
     _currentId(elementSf2, sf2Index)
 {
     SetName("SoundFont Workspace");
@@ -50,16 +55,24 @@ SoundfontPanel::SoundfontPanel(wxWindow * parent,
         _splitter, _sm, _sf2Index,
         [this](const EltID &id) { onTreeSelectionChanged(id); },
         [this](const EltID &id) {
-            if (_synth != nullptr &&
-                (id.typeElement == elementSmpl || id.typeElement == elementInst ||
-                 id.typeElement == elementInstSmpl || id.typeElement == elementPrst ||
-                 id.typeElement == elementPrstInst))
+            if (id.typeElement == elementSmpl || id.typeElement == elementInst ||
+                id.typeElement == elementInstSmpl || id.typeElement == elementPrst ||
+                id.typeElement == elementPrstInst)
             {
-                _synth->stop(true, true);
-                const int key = (id.typeElement == elementSmpl) ? -1 : 60;
-                _synth->play(id, -1, key, 100);
-                if (_onAnnounce)
-                    _onAnnounce("Auditioning selected element.");
+                const bool stereoGroup = (_treePanel != nullptr && _treePanel->isStereoGroupSelected());
+                if (_onActivateAudition)
+                {
+                    _onActivateAudition(id, stereoGroup);
+                }
+                else if (_synth != nullptr)
+                {
+                    _synth->stop(true, true);
+                    _synth->setStereo(stereoGroup);
+                    const int key = (id.typeElement == elementSmpl) ? -1 : 60;
+                    _synth->play(id, -1, key, 100);
+                    if (_onAnnounce)
+                        _onAnnounce("Auditioning selected element.");
+                }
             }
         },
         [this]() { deleteSelectedElement(); },
@@ -93,7 +106,12 @@ SoundfontPanel::SoundfontPanel(wxWindow * parent,
     btnApplyMeta->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { applyGeneralMetadata(); });
 
     // 2. Sample Editor Pane
-    _samplePanel = new SampleEditorPanel(_detailContainer, _sm, _synth, _onAnnounce);
+    _samplePanel = new SampleEditorPanel(
+        _detailContainer, _sm, _synth, _onAnnounce, _onAuditionStateChanged,
+        [this](const EltID &id) {
+            if (_treePanel != nullptr)
+                _treePanel->refreshSamplePresentation(id);
+        });
 
     // 3. Instrument / Preset Header + Generator Table Wrapper
     _mappingWrapper = new wxPanel(_detailContainer, wxID_ANY);
@@ -147,10 +165,18 @@ EltID SoundfontPanel::selectedId() const
     return _treePanel ? _treePanel->selectedId() : _currentId;
 }
 
-void SoundfontPanel::refreshAll(const EltID &preferId)
+IdList SoundfontPanel::selectedIds() const
 {
     if (_treePanel != nullptr)
-        _treePanel->rebuildTree(preferId.typeElement != elementUnknown ? preferId : selectedId());
+        return _treePanel->selectedIds();
+    return _currentId.typeElement != elementUnknown ? IdList(_currentId) : IdList{};
+}
+
+void SoundfontPanel::refreshAll(const EltID &preferId, bool preferStereoGroup)
+{
+    if (_treePanel != nullptr)
+        _treePanel->rebuildTree(preferId.typeElement != elementUnknown ? preferId : selectedId(),
+                                preferStereoGroup);
 }
 
 void SoundfontPanel::focusTreePane()
@@ -211,9 +237,14 @@ void SoundfontPanel::onTreeSelectionChanged(const EltID &id)
     switch (id.typeElement)
     {
     case elementSmpl:
-        _samplePanel->loadSample(id);
+    {
+        const EltID partner = (_treePanel != nullptr && _treePanel->isStereoGroupSelected())
+            ? _treePanel->selectedStereoPartner()
+            : EltID(elementUnknown);
+        _samplePanel->loadSample(id, partner);
         showDetailPane(_samplePanel);
         break;
+    }
     case elementInst:
     case elementInstSmpl:
     case elementPrst:
@@ -378,6 +409,7 @@ void SoundfontPanel::importAudioSamples(const wxArrayString &paths)
         return;
 
     EltID firstImported(elementUnknown);
+    bool firstIsStereo = false;
     int count = 0;
     for (const wxString &wxPath : paths)
     {
@@ -444,7 +476,10 @@ void SoundfontPanel::importAudioSamples(const wxArrayString &paths)
                     _sm->set(idR, champ_wSampleLink, idxVal);
 
                     if (firstImported.typeElement == elementUnknown)
+                    {
                         firstImported = idL;
+                        firstIsStereo = true;
+                    }
                     count += 2;
                 }
             }
@@ -452,7 +487,7 @@ void SoundfontPanel::importAudioSamples(const wxArrayString &paths)
     }
 
     _sm->endEditing("sample:import");
-    refreshAll(firstImported);
+    refreshAll(firstImported, firstIsStereo);
     focusTreePane();
     if (_onAnnounce)
         _onAnnounce(wxString::Format("Imported %d sample(s).", count));
@@ -462,12 +497,21 @@ void SoundfontPanel::bindSelectedSampleToInstrument()
 {
     if (_sm == nullptr)
         return;
-    const EltID sel = selectedId();
-    if (sel.typeElement != elementSmpl)
+    const IdList sel = selectedIds();
+    if (sel.empty())
     {
         if (_onAnnounce)
-            _onAnnounce("Select a Sample in the tree first to bind it to an Instrument.");
+            _onAnnounce("Select one or more Samples in the tree first to bind to an Instrument.");
         return;
+    }
+    for (const EltID &id : sel)
+    {
+        if (id.typeElement != elementSmpl)
+        {
+            if (_onAnnounce)
+                _onAnnounce("Select only Samples to bind to an Instrument (press Escape to clear selection).");
+            return;
+        }
     }
 
     Soundfont * sf = _sm->getSoundfonts()->getSoundfont(_sf2Index);
@@ -488,47 +532,66 @@ void SoundfontPanel::bindSelectedSampleToInstrument()
     }
 
     int targetInstIdx = -1;
+    bool autoCreatedInst = false;
     if (choices.IsEmpty())
     {
         targetInstIdx = _sm->add(EltID(elementInst, _sf2Index));
         if (targetInstIdx >= 0)
-            _sm->set(EltID(elementInst, _sf2Index, targetInstIdx), champ_name, _sm->getQstr(sel, champ_name));
+        {
+            _sm->set(EltID(elementInst, _sf2Index, targetInstIdx), champ_name, _sm->getQstr(sel.front(), champ_name));
+            autoCreatedInst = true;
+        }
     }
     else
     {
-        wxSingleChoiceDialog dlg(this, "Choose destination Instrument:", "Bind Sample to Instrument", choices);
+        const wxString prompt = wxString::Format("Choose destination Instrument for %zu %s:",
+                                                 sel.size(), sel.size() == 1 ? "sample" : "samples");
+        wxSingleChoiceDialog dlg(this, prompt, "Bind Sample to Instrument", choices);
         if (dlg.ShowModal() != wxID_OK)
             return;
-        targetInstIdx = instIndices[static_cast<size_t>(dlg.GetSelection())];
+        const int choiceIdx = dlg.GetSelection();
+        if (choiceIdx < 0 || choiceIdx >= static_cast<int>(instIndices.size()))
+            return;
+        targetInstIdx = instIndices[static_cast<size_t>(choiceIdx)];
     }
 
     if (targetInstIdx < 0)
         return;
 
-    const int divIdx = _sm->add(EltID(elementInstSmpl, _sf2Index, targetInstIdx));
-    if (divIdx >= 0)
+    const BatchBindResult res = SoundfontBinder::bindSamplesToInstrument(_sm, _sf2Index, sel, targetInstIdx, true);
+    if (res.success)
     {
-        EltID divId(elementInstSmpl, _sf2Index, targetInstIdx, divIdx);
-        AttributeValue val{};
-        val.wValue = static_cast<uint16_t>(sel.indexElt);
-        _sm->set(divId, champ_sampleID, val);
-        _sm->endEditing("instrument:bind_sample");
-        refreshAll(divId);
-        if (_onAnnounce)
-            _onAnnounce("Sample bound to instrument.");
+        if (_treePanel != nullptr)
+            _treePanel->unmarkIds(sel);
+        refreshAll(res.createdZones.empty() ? EltID(elementInst, _sf2Index, targetInstIdx) : res.createdZones.front());
     }
+    else if (autoCreatedInst)
+    {
+        _sm->revertNewEditing();
+    }
+    if (_onAnnounce)
+        _onAnnounce(A11y::toWx(res.message));
 }
 
 void SoundfontPanel::bindSelectedInstrumentToPreset()
 {
     if (_sm == nullptr)
         return;
-    const EltID sel = selectedId();
-    if (sel.typeElement != elementInst)
+    const IdList sel = selectedIds();
+    if (sel.empty())
     {
         if (_onAnnounce)
-            _onAnnounce("Select an Instrument in the tree first to bind it to a Preset.");
+            _onAnnounce("Select one or more Instruments in the tree first to bind to a Preset.");
         return;
+    }
+    for (const EltID &id : sel)
+    {
+        if (id.typeElement != elementInst)
+        {
+            if (_onAnnounce)
+                _onAnnounce("Select only Instruments to bind to a Preset (press Escape to clear selection).");
+            return;
+        }
     }
 
     Soundfont * sf = _sm->getSoundfonts()->getSoundfont(_sf2Index);
@@ -552,13 +615,14 @@ void SoundfontPanel::bindSelectedInstrumentToPreset()
     }
 
     int targetPrstIdx = -1;
+    bool autoCreatedPrst = false;
     if (choices.IsEmpty())
     {
         targetPrstIdx = _sm->add(EltID(elementPrst, _sf2Index));
         if (targetPrstIdx >= 0)
         {
             EltID pId(elementPrst, _sf2Index, targetPrstIdx);
-            _sm->set(pId, champ_name, _sm->getQstr(sel, champ_name));
+            _sm->set(pId, champ_name, _sm->getQstr(sel.front(), champ_name));
             int bank = 0, preset = 0;
             _sm->firstAvailablePresetBank(EltID(elementSf2, _sf2Index), bank, preset);
             AttributeValue v{};
@@ -566,70 +630,69 @@ void SoundfontPanel::bindSelectedInstrumentToPreset()
             _sm->set(pId, champ_wBank, v);
             v.wValue = static_cast<uint16_t>(std::max(0, preset));
             _sm->set(pId, champ_wPreset, v);
+            autoCreatedPrst = true;
         }
     }
     else
     {
-        wxSingleChoiceDialog dlg(this, "Choose destination Preset:", "Bind Instrument to Preset", choices);
+        const wxString prompt = wxString::Format("Choose destination Preset for %zu %s:",
+                                                 sel.size(), sel.size() == 1 ? "instrument" : "instruments");
+        wxSingleChoiceDialog dlg(this, prompt, "Bind Instrument to Preset", choices);
         if (dlg.ShowModal() != wxID_OK)
             return;
-        targetPrstIdx = prstIndices[static_cast<size_t>(dlg.GetSelection())];
+        const int choiceIdx = dlg.GetSelection();
+        if (choiceIdx < 0 || choiceIdx >= static_cast<int>(prstIndices.size()))
+            return;
+        targetPrstIdx = prstIndices[static_cast<size_t>(choiceIdx)];
     }
 
     if (targetPrstIdx < 0)
         return;
 
-    const int divIdx = _sm->add(EltID(elementPrstInst, _sf2Index, targetPrstIdx));
-    if (divIdx >= 0)
+    const BatchBindResult res = SoundfontBinder::bindInstrumentsToPreset(_sm, _sf2Index, sel, targetPrstIdx, true);
+    if (res.success)
     {
-        EltID divId(elementPrstInst, _sf2Index, targetPrstIdx, divIdx);
-        AttributeValue val{};
-        val.wValue = static_cast<uint16_t>(sel.indexElt);
-        _sm->set(divId, champ_instrument, val);
-        _sm->endEditing("preset:bind_instrument");
-        refreshAll(divId);
-        if (_onAnnounce)
-            _onAnnounce("Instrument bound to preset.");
+        if (_treePanel != nullptr)
+            _treePanel->unmarkIds(sel);
+        refreshAll(res.createdZones.empty() ? EltID(elementPrst, _sf2Index, targetPrstIdx) : res.createdZones.front());
     }
+    else if (autoCreatedPrst)
+    {
+        _sm->revertNewEditing();
+    }
+    if (_onAnnounce)
+        _onAnnounce(A11y::toWx(res.message));
 }
 
 void SoundfontPanel::deleteSelectedElement()
 {
     if (_sm == nullptr || _treePanel == nullptr)
         return;
-    const EltID id = selectedId();
-    if (id.typeElement != elementSmpl && id.typeElement != elementInst &&
-        id.typeElement != elementInstSmpl && id.typeElement != elementPrst &&
-        id.typeElement != elementPrstInst)
+    const IdList sel = selectedIds();
+    if (sel.empty())
     {
         if (_onAnnounce)
             _onAnnounce("Only Samples, Instruments, Presets, or Zones can be deleted.");
         return;
     }
 
-    const wxTreeItemId neighborItem = _treePanel->findNeighborForSelected();
-    EltID neighborId = _treePanel->elementIdForItem(neighborItem);
-    if (neighborId.typeElement == elementUnknown)
-        neighborId = EltID(elementSf2, _sf2Index);
+    bool neighborIsGroup = false;
+    const EltID neighborId = _treePanel->findSurvivingNeighbor(sel, &neighborIsGroup);
 
     if (_synth != nullptr)
         _synth->stopImmediate();
+    if (_onAuditionStateChanged)
+        _onAuditionStateChanged(EltID(elementUnknown));
 
-    int msg = 0;
-    _sm->remove(id, &msg);
-    if (msg != 0)
+    const BatchDeleteResult res = SoundfontBinder::deleteElements(_sm, sel, true);
+    if (res.deletedCount > 0)
     {
-        _sm->revertNewEditing();
-        if (_onAnnounce)
-            _onAnnounce("Cannot delete element because it is still referenced by another item.");
-        return;
+        _treePanel->unmarkIds(sel);
+        refreshAll(neighborId, neighborIsGroup);
+        focusTreePane();
     }
-
-    _sm->endEditing("element:delete");
-    refreshAll(neighborId);
-    focusTreePane();
     if (_onAnnounce)
-        _onAnnounce("Element deleted.");
+        _onAnnounce(A11y::toWx(res.message));
 }
 
 void SoundfontPanel::duplicateSelectedElement()
@@ -642,6 +705,42 @@ void SoundfontPanel::duplicateSelectedElement()
         if (_onAnnounce)
             _onAnnounce("Select a Sample, Instrument, or Preset to duplicate.");
         return;
+    }
+
+    if (id.typeElement == elementSmpl && _treePanel != nullptr && _treePanel->isStereoGroupSelected())
+    {
+        EltID partnerId = _treePanel->selectedStereoPartner();
+        if (partnerId.typeElement == elementSmpl && _sm->isValid(partnerId))
+        {
+            Duplicator dup;
+            dup.setNonInteractive();
+            const EltID copyL = dup.duplicate(id);
+            const EltID copyR = dup.duplicate(partnerId);
+            if (copyL.typeElement == elementSmpl && copyR.typeElement == elementSmpl)
+            {
+                const SFSampleLink origL = _sm->get(id, champ_sfSampleType).sfLinkValue;
+                const SFSampleLink origR = _sm->get(partnerId, champ_sfSampleType).sfLinkValue;
+                AttributeValue val{};
+                val.sfLinkValue = (origL == RomLeftSample || origL == RomRightSample || origL == RomLinkedSample)
+                    ? (origL == RomLinkedSample ? RomLinkedSample : RomLeftSample)
+                    : (origL == linkedSample ? linkedSample : leftSample);
+                _sm->set(copyL, champ_sfSampleType, val);
+                val.wValue = static_cast<uint16_t>(copyR.indexElt);
+                _sm->set(copyL, champ_wSampleLink, val);
+
+                val.sfLinkValue = (origR == RomLeftSample || origR == RomRightSample || origR == RomLinkedSample)
+                    ? (origR == RomLinkedSample ? RomLinkedSample : RomRightSample)
+                    : (origR == linkedSample ? linkedSample : rightSample);
+                _sm->set(copyR, champ_sfSampleType, val);
+                val.wValue = static_cast<uint16_t>(copyL.indexElt);
+                _sm->set(copyR, champ_wSampleLink, val);
+            }
+            _sm->endEditing("element:duplicate");
+            refreshAll(copyL, true);
+            if (_onAnnounce)
+                _onAnnounce("Stereo sample group duplicated.");
+            return;
+        }
     }
 
     Duplicator dup;
@@ -663,12 +762,11 @@ void SoundfontPanel::runToolById(const std::string &toolId)
     if (tool == nullptr)
         return;
 
-    IdList ids;
+    IdList ids = selectedIds();
     const EltID sel = selectedId();
-    if (sel.typeElement == elementUnknown)
+    const bool wasGroup = (_treePanel != nullptr && _treePanel->isStereoGroupSelected());
+    if (ids.empty())
         ids.push_back(EltID(elementSf2, _sf2Index));
-    else
-        ids.push_back(sel);
 
     if (!tool->isCompatible(ids))
     {
@@ -686,8 +784,13 @@ void SoundfontPanel::runToolById(const std::string &toolId)
         params = dlg.getValues();
     }
 
+    if (_synth != nullptr)
+        _synth->stopImmediate();
+    if (_onAuditionStateChanged)
+        _onAuditionStateChanged(EltID(elementUnknown));
+
     const ToolResult res = reg.runTool(toolId, _sm, ids, params, true);
-    refreshAll(sel);
+    refreshAll(sel, wasGroup);
     if (res.message.find('\n') != std::string::npos)
         A11y::showAccessibleTextReport(this, A11y::toWx(tool->name()), A11y::toWx(res.message));
     if (_onAnnounce)

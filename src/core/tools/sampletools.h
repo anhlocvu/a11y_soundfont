@@ -22,6 +22,17 @@ public:
     ToolResult run(SoundfontManager *sm, const IdList &ids, const ToolParamValues &params) override;
 };
 
+class ToolAutoTune : public ITool
+{
+public:
+    std::string id() const override { return "auto_tune"; }
+    std::string name() const override { return "Auto-tune pitch"; }
+    std::string category() const override { return "Sample"; }
+    std::string summary() const override { return "Detects fundamental pitch and sets root key and pitch correction (cents)."; }
+    bool isCompatible(const IdList &ids) const override { return ids.areAllWithType(elementSmpl); }
+    ToolResult run(SoundfontManager *sm, const IdList &ids, const ToolParamValues &params) override;
+};
+
 class ToolTrim : public ITool
 {
 public:
