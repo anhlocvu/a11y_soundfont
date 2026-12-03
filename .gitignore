@@ -30,3 +30,12 @@
 *.exe
 *.out
 *.app
+
+# Build & local cache
+build/
+out/
+_deps/
+.vs/
+CMakeUserPresets.json
+.a11y-history/
+polyphone/
