@@ -4,7 +4,13 @@
 ***************************************************************************/
 
 #include "soundfontbinder.h"
+#include "division.h"
+#include "instprst.h"
+#include "sampleutils.h"
+#include "smpl.h"
+#include "soundfont.h"
 #include "soundfontmanager.h"
+#include "soundfonts.h"
 #include <algorithm>
 #include <vector>
 
@@ -37,6 +43,40 @@ bool hasValidPositiveIndices(const EltID &id)
     if ((id.typeElement == elementInstSmpl || id.typeElement == elementPrstInst) && id.indexElt2 < 0)
         return false;
     return true;
+}
+
+bool isLeftChannelType(SFSampleLink link)
+{
+    return link == leftSample || link == RomLeftSample;
+}
+
+bool isRightChannelType(SFSampleLink link)
+{
+    return link == rightSample || link == RomRightSample;
+}
+
+bool isLinkedChannelType(SFSampleLink link)
+{
+    return link == linkedSample || link == RomLinkedSample;
+}
+
+bool isStereoCandidateType(SFSampleLink link)
+{
+    return isLeftChannelType(link) || isRightChannelType(link) || isLinkedChannelType(link);
+}
+
+RangesType effectiveRange(Division * div, Division * globalDiv, AttributeType champ)
+{
+    if (div != nullptr && div->isSet(champ))
+        return div->getGen(champ).rValue;
+    if (globalDiv != nullptr && globalDiv->isSet(champ))
+        return globalDiv->getGen(champ).rValue;
+    return RangesType{0, 127};
+}
+
+bool rangesEqual(const RangesType &a, const RangesType &b)
+{
+    return a.byLo == b.byLo && a.byHi == b.byHi;
 }
 } // namespace
 
@@ -256,6 +296,263 @@ BatchDeleteResult deleteElements(SoundfontManager * sm,
         res.message = "Nothing to delete.";
     }
     return res;
+}
+
+bool resolveMutualStereoSamplePair(Soundfont * sf, int sampleIdx, int &outLeftIdx, int &outRightIdx)
+{
+    if (sf == nullptr || sampleIdx < 0)
+        return false;
+    Smpl * sA = sf->getSample(sampleIdx);
+    if (sA == nullptr || sA->isHidden() || !isStereoCandidateType(sA->_sfSampleType))
+        return false;
+
+    const int partnerIdx = static_cast<int>(sA->_wSampleLink);
+    if (partnerIdx == sampleIdx || partnerIdx < 0)
+        return false;
+
+    Smpl * sB = sf->getSample(partnerIdx);
+    if (sB == nullptr || sB->isHidden() || !isStereoCandidateType(sB->_sfSampleType))
+        return false;
+    if (static_cast<int>(sB->_wSampleLink) != sampleIdx)
+        return false;
+
+    if (isLeftChannelType(sA->_sfSampleType) && isRightChannelType(sB->_sfSampleType))
+    {
+        outLeftIdx = sampleIdx;
+        outRightIdx = partnerIdx;
+        return true;
+    }
+    if (isRightChannelType(sA->_sfSampleType) && isLeftChannelType(sB->_sfSampleType))
+    {
+        outLeftIdx = partnerIdx;
+        outRightIdx = sampleIdx;
+        return true;
+    }
+    if (isLinkedChannelType(sA->_sfSampleType) && isLinkedChannelType(sB->_sfSampleType))
+    {
+        outLeftIdx = std::min(sampleIdx, partnerIdx);
+        outRightIdx = std::max(sampleIdx, partnerIdx);
+        return true;
+    }
+    return false;
+}
+
+std::vector<StereoZoneEntry> groupInstrumentZones(Soundfont * sf, int sf2Index, int instIndex)
+{
+    std::vector<StereoZoneEntry> entries;
+    if (sf == nullptr || instIndex < 0)
+        return entries;
+
+    InstPrst * inst = sf->getInstrument(instIndex);
+    if (inst == nullptr || inst->isHidden())
+        return entries;
+
+    struct ZoneInfo
+    {
+        EltID zoneId{elementUnknown};
+        int sampleIdx = -1;
+        int leftSmplIdx = -1;
+        int rightSmplIdx = -1;
+        bool isStereoLeft = false;
+        bool isStereoRight = false;
+        RangesType keyRange{0, 127};
+        RangesType velRange{0, 127};
+    };
+
+    Division * globalDiv = inst->getGlobalDivision();
+    const auto &divs = inst->getDivisions();
+    std::vector<ZoneInfo> zones;
+    zones.reserve(static_cast<size_t>(divs.positionCount()));
+
+    for (int pos = 0; pos < divs.positionCount(); ++pos)
+    {
+        Division * div = divs.atPosition(pos);
+        if (div == nullptr || div->isHidden())
+            continue;
+        ZoneInfo info;
+        info.zoneId = div->getId();
+        info.zoneId.indexSf2 = sf2Index;
+        info.keyRange = effectiveRange(div, globalDiv, champ_keyRange);
+        info.velRange = effectiveRange(div, globalDiv, champ_velRange);
+        if (div->isSet(champ_sampleID))
+        {
+            info.sampleIdx = static_cast<int>(div->getGen(champ_sampleID).wValue);
+            if (resolveMutualStereoSamplePair(sf, info.sampleIdx, info.leftSmplIdx, info.rightSmplIdx))
+            {
+                info.isStereoLeft = (info.sampleIdx == info.leftSmplIdx);
+                info.isStereoRight = (info.sampleIdx == info.rightSmplIdx);
+            }
+        }
+        zones.push_back(info);
+    }
+
+    const size_t n = zones.size();
+    std::vector<int> partnerIdx(n, -1);
+
+    // Three-pass deterministic matching: exact key+vel match first, partial range match second, positional fallback third.
+    for (int pass = 0; pass < 3; ++pass)
+    {
+        for (size_t i = 0; i < n; ++i)
+        {
+            if (partnerIdx[i] >= 0 || !zones[i].isStereoLeft)
+                continue;
+            for (size_t j = 0; j < n; ++j)
+            {
+                if (i == j || partnerIdx[j] >= 0 || !zones[j].isStereoRight)
+                    continue;
+                if (zones[j].sampleIdx != zones[i].rightSmplIdx)
+                    continue;
+
+                const bool sameKey = rangesEqual(zones[i].keyRange, zones[j].keyRange);
+                const bool sameVel = rangesEqual(zones[i].velRange, zones[j].velRange);
+                if (pass == 0 && !(sameKey && sameVel))
+                    continue;
+                if (pass == 1 && !(sameKey || sameVel))
+                    continue;
+
+                partnerIdx[i] = static_cast<int>(j);
+                partnerIdx[j] = static_cast<int>(i);
+                break;
+            }
+        }
+    }
+
+    std::vector<bool> emitted(n, false);
+    for (size_t i = 0; i < n; ++i)
+    {
+        if (emitted[i])
+            continue;
+        const int p = partnerIdx[i];
+        if (p >= 0)
+        {
+            const size_t leftPos = zones[i].isStereoLeft ? i : static_cast<size_t>(p);
+            const size_t rightPos = zones[i].isStereoLeft ? static_cast<size_t>(p) : i;
+            emitted[leftPos] = true;
+            emitted[rightPos] = true;
+
+            Smpl * sL = sf->getSample(zones[leftPos].leftSmplIdx);
+            Smpl * sR = sf->getSample(zones[rightPos].rightSmplIdx);
+            std::string baseName;
+            if (sL != nullptr && sR != nullptr)
+            {
+                baseName = SampleUtils::deriveStereoBaseName(sL->display(), sR->display());
+                if (baseName.empty())
+                    baseName = sL->display();
+            }
+
+            StereoZoneEntry entry;
+            entry.isStereoPair = true;
+            entry.primaryZoneId = zones[leftPos].zoneId;
+            entry.partnerZoneId = zones[rightPos].zoneId;
+            entry.leftSampleId = EltID(elementSmpl, sf2Index, zones[leftPos].leftSmplIdx);
+            entry.rightSampleId = EltID(elementSmpl, sf2Index, zones[rightPos].rightSmplIdx);
+            entry.baseName = baseName;
+            entries.push_back(std::move(entry));
+        }
+        else
+        {
+            emitted[i] = true;
+            StereoZoneEntry entry;
+            entry.isStereoPair = false;
+            entry.primaryZoneId = zones[i].zoneId;
+            entries.push_back(std::move(entry));
+        }
+    }
+
+    return entries;
+}
+
+std::vector<StereoZoneEntry> groupInstrumentZones(SoundfontManager * sm, int sf2Index, int instIndex)
+{
+    if (sm == nullptr || sf2Index < 0 || instIndex < 0)
+        return {};
+    Soundfont * sf = sm->getSoundfonts()->getSoundfont(sf2Index);
+    return groupInstrumentZones(sf, sf2Index, instIndex);
+}
+
+bool findStereoPartnerZone(SoundfontManager * sm,
+                           const EltID &zoneId,
+                           EltID * outPrimaryId,
+                           EltID * outPartnerId)
+{
+    if (sm == nullptr || zoneId.typeElement != elementInstSmpl)
+        return false;
+    const std::vector<StereoZoneEntry> entries = groupInstrumentZones(sm, zoneId.indexSf2, zoneId.indexElt);
+    for (const StereoZoneEntry &e : entries)
+    {
+        if (!e.isStereoPair)
+            continue;
+        if (e.primaryZoneId == zoneId || e.partnerZoneId == zoneId)
+        {
+            if (outPrimaryId != nullptr)
+                *outPrimaryId = e.primaryZoneId;
+            if (outPartnerId != nullptr)
+                *outPartnerId = e.partnerZoneId;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool setZonePairGenerator(SoundfontManager * sm,
+                          const EltID &zoneId,
+                          const EltID &partnerZoneId,
+                          AttributeType champ,
+                          AttributeValue val,
+                          bool commitUndo,
+                          const std::string &editingSource)
+{
+    if (sm == nullptr ||
+        (zoneId.typeElement != elementInstSmpl && zoneId.typeElement != elementPrstInst) ||
+        !hasValidPositiveIndices(zoneId))
+        return false;
+    EltID primaryCopy = zoneId;
+    if (!sm->isValid(primaryCopy))
+        return false;
+
+    sm->set(primaryCopy, champ, val);
+    EltID partnerCopy = partnerZoneId;
+    if ((partnerZoneId.typeElement == elementInstSmpl || partnerZoneId.typeElement == elementPrstInst) &&
+        hasValidPositiveIndices(partnerZoneId) &&
+        partnerZoneId != zoneId &&
+        sm->isValid(partnerCopy))
+    {
+        sm->set(partnerCopy, champ, val);
+    }
+
+    if (commitUndo)
+        sm->endEditing(editingSource);
+    return true;
+}
+
+bool resetZonePairGenerator(SoundfontManager * sm,
+                            const EltID &zoneId,
+                            const EltID &partnerZoneId,
+                            AttributeType champ,
+                            bool commitUndo,
+                            const std::string &editingSource)
+{
+    if (sm == nullptr ||
+        (zoneId.typeElement != elementInstSmpl && zoneId.typeElement != elementPrstInst) ||
+        !hasValidPositiveIndices(zoneId))
+        return false;
+    EltID primaryCopy = zoneId;
+    if (!sm->isValid(primaryCopy))
+        return false;
+
+    sm->reset(primaryCopy, champ);
+    EltID partnerCopy = partnerZoneId;
+    if ((partnerZoneId.typeElement == elementInstSmpl || partnerZoneId.typeElement == elementPrstInst) &&
+        hasValidPositiveIndices(partnerZoneId) &&
+        partnerZoneId != zoneId &&
+        sm->isValid(partnerCopy))
+    {
+        sm->reset(partnerCopy, champ);
+    }
+
+    if (commitUndo)
+        sm->endEditing(editingSource);
+    return true;
 }
 
 } // namespace SoundfontBinder

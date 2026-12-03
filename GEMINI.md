@@ -83,3 +83,27 @@ Khởi tạo và hoàn thiện ứng dụng **a11y soundfont** (phiên bản đ�
 - **Kiểm thử UIA E2E (`pywinauto` + `pytest`)**:
   - `python -m pytest tests\a11y_e2e\test_ui_accessibility.py -v` -> `6 / 6` passed (`134.24s`), gồm cả `test_stereo_sample_group_autotune_and_toggle_audition` kiểm tra import WAV stereo -> nút nhóm cha + con L/R -> `Auto-Loop` + `Auto-Tune Root Key and Pitch` -> toggle `Audition Sample` / `Stop Sample Audition` và `Play Reference Note (F9)` / `Stop Reference Note (F9)`.
 
+
+## Nhật ký phát triển — 2026-12-03 (Gom nhóm Stereo Zone trong Instrument & Chỉnh sửa cặp đồng bộ)
+
+### Mục tiêu đã hoàn thành
+1. **Đặc tả Spec Kit (`specs/004-instrument-stereo-zone-groups/`)**:
+   - Đã lập và hoàn thiện `spec.md`, `plan.md`, `research.md`, `data-model.md`, `quickstart.md`, `tasks.md` và cập nhật `.specify/feature.json`.
+2. **Lõi ghép cặp Stereo Zone thuần C++17 (`src/core/soundfontbinder.{h,cpp}`, `src/core/tools/divisiontools.cpp`)**:
+   - Tách `SoundfontBinder::resolveMutualStereoSamplePair` dùng chung, triển khai `SoundfontBinder::groupInstrumentZones` (ghép cặp L/R qua 3 lượt ưu tiên: khớp cả `keyRange`+`velRange`, khớp 1 phần range, và ghép theo vị trí cho trường hợp nhiều layer dùng cùng 1 cặp sample stereo hoặc R đứng trước L), `findStereoPartnerZone`, `setZonePairGenerator` và `resetZonePairGenerator` (có kiểm tra chỉ số hợp lệ `>= 0`).
+   - Khắc phục lỗi chạy đúp trong `divisiontools.cpp` (`ToolAutoDistribution`, `ToolCelesteTuning`, `ToolChangeAttenuation`, `ToolTransposeInstrument`, `ToolDuplicateByKey`) bằng cách gom `ids.getSelectedIds(elementInst/elementPrst)` trước khi lặp, tránh áp dụng 2 lần khi đang chọn Stereo Zone Group (`[zoneL, zoneR]`).
+3. **Nhóm Stereo Zone dạng cây cha-con & Chỉnh sửa Generator/Modulator đồng bộ (`src/ui/soundfont_tree.{h,cpp}`, `src/ui/generator_table.{h,cpp}`, `src/ui/soundfont_panel.cpp`, `src/ui/a11y_helpers.cpp`)**:
+   - `SoundfontTreePanel` phân tách namespace key (`stereo:smpl:...` và `stereo:zone:...`), gom các cặp zone L/R trong Instrument thành nút nhóm cha `<BaseName> (Stereo Zone, Keys ..., Vel ...)` (mở rộng bằng `Right Arrow` ra 2 con `Left` và `Right`), hỗ trợ `Filter Tree`, `Space`/`Shift+Arrow`/`Ctrl+A`, `Ctrl+D` nhân bản cặp, `Del` xóa cặp, làm mới subtree khi sửa Global Zone, và `schedulePairVerify` qua `CallAfter` để không rebuild cây giả giữa giao dịch cặp L/R.
+   - `GeneratorTablePanel` nhận cặp `(id, partnerId)`, hiển thị `Mixed (L: ..., R: ...)` cho các giá trị khác nhau (như `Pan: -50.000 / 50.000`), áp dụng chỉnh sửa (`Enter`/`F2`) và reset (`Del`) đồng thời cho cả L và R trong 1 bước Undo (`Ctrl+Z`) mà không đụng tới Pan khi sửa `Key range`/`Velocity range`, bảo vệ giá trị `Mixed` khỏi bị xóa nhầm khi bỏ trống ô nhập, đồng bộ Modulator với nhãn `[L+R]`/`[L only]`/`[R only]`/`[L+R Mixed]` + chọn sẵn dòng khi load, và gọi callback cập nhật nhãn cây ngay lập tức.
+   - `SoundfontPanel::bindSelectedSampleToInstrument` tự chọn nút Stereo Zone Group vừa tạo; `duplicateSelectedElement` hỗ trợ nhân bản cả Stereo Zone Group lẫn zone đơn.
+   - `A11y::setAccessibleName` dùng `IAccPropServices::SetHwndPropStr` (`PROPID_ACC_NAME`) cho `wxTextCtrl` (và ô nhập con bên trong `wxSpinCtrl`/`wxSpinCtrlDouble`), giữ nguyên UIA `ValuePattern`/`TextPattern` Win32 Edit thuần.
+
+### Lệnh Build & Kết quả Kiểm thử (đã xác minh sau lần sửa cuối)
+- **Biên dịch Release**: `cmake --build --preset win64-release --parallel` -> Thành công (`build\Release\a11y_soundfont.exe`).
+- **CTest & C++ Unit/Integration Tests**:
+  - `ctest --preset win64-release --output-on-failure` -> `1/1` Passed (`0.72s`).
+  - `.\build\tests\cpp\Release\a11y_sf_tests.exe` -> `32 / 32` test cases passed, `9074 / 9074` assertions passed (`Status: SUCCESS!`).
+- **Kiểm thử UIA E2E (`pywinauto` + `pytest`)**:
+  - `python -m pytest tests\a11y_e2e\test_ui_accessibility.py -v` -> `7 / 7` passed (`194.24s`), gồm cả `test_instrument_stereo_zone_group_and_paired_editing` kiểm tra bind stereo sample -> nút nhóm `Stereo Zone` -> mở rộng con L/R -> sửa `Velocity range` & `Key range` 1 lần cập nhật cả 2 con mà giữ nguyên `Pan` `Mixed (L: -50.000, R: 50.000)` -> `Duplicate Selected`, `Undo`, và `Delete Selected`.
+
+

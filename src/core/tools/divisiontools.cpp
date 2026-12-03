@@ -54,8 +54,11 @@ ToolResult ToolAutoDistribution::run(SoundfontManager *sm, const IdList &ids, co
     if (!isCompatible(ids))
         return {false, false, "Select one or more instruments first."};
 
+    IdList copy = ids;
+    const IdList targetInsts = copy.getSelectedIds(elementInst);
+
     int instCount = 0;
-    for (const EltID &instId : ids)
+    for (const EltID &instId : targetInsts)
     {
         EltID divParent(elementInstSmpl, instId.indexSf2, instId.indexElt);
         std::vector<std::pair<int, EltID>> sortedDivs;
@@ -137,7 +140,10 @@ ToolResult ToolCelesteTuning::run(SoundfontManager *sm, const IdList &ids, const
     double coef = std::max(0.01, params.getDouble("coefficient", 2.0));
     int count = 0;
 
-    for (const EltID &idInst : ids)
+    IdList copy = ids;
+    const IdList targetInsts = copy.getSelectedIds(elementInst);
+
+    for (const EltID &idInst : targetInsts)
     {
         auto effective = [&](EltID idDiv, AttributeType champ) -> AttributeValue {
             if (sm->isSet(idDiv, champ))
@@ -219,8 +225,11 @@ ToolResult ToolChangeAttenuation::run(SoundfontManager *sm, const IdList &ids, c
         return static_cast<int16_t>(c);
     };
 
+    IdList copy = ids;
+    const IdList targets = copy.getSelectedIds(isInst ? elementInst : elementPrst);
+
     int modified = 0;
-    for (const EltID &id : ids)
+    for (const EltID &id : targets)
     {
         AttributeValue val{};
         int baseAtt = sm->isSet(id, champ_initialAttenuation) ? sm->get(id, champ_initialAttenuation).shValue : 0;
@@ -266,9 +275,12 @@ ToolResult ToolTransposeInstrument::run(SoundfontManager *sm, const IdList &ids,
     int semiTones = static_cast<int>(std::llround(shift));
     int correction = static_cast<int>(std::llround(100.0 * (shift - semiTones)));
 
+    IdList copy = ids;
+    const IdList targetInsts = copy.getSelectedIds(elementInst);
+
     int count = 0;
     int clamped = 0;
-    for (const EltID &id : ids)
+    for (const EltID &id : targetInsts)
     {
         EltID divId(elementInstSmpl, id.indexSf2, id.indexElt);
         auto sibs = sm->getSiblings(divId);
@@ -338,9 +350,11 @@ ToolResult ToolDuplicateByKey::run(SoundfontManager *sm, const IdList &ids, cons
         return {false, false, "Select one or more instruments or presets first."};
 
     bool isInst = (ids[0].typeElement == elementInst || ids[0].typeElement == elementInstSmpl);
+    IdList copy = ids;
+    const IdList targets = copy.getSelectedIds(isInst ? elementInst : elementPrst);
     int createdCount = 0;
 
-    for (const EltID &parentId : ids)
+    for (const EltID &parentId : targets)
     {
         Soundfont *sf = sm->getSoundfonts()->getSoundfont(parentId.indexSf2);
         InstPrst *elt = isInst ? sf->getInstrument(parentId.indexElt) : sf->getPreset(parentId.indexElt);

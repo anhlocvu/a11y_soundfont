@@ -1,6 +1,7 @@
 #include "doctest.h"
 #include "soundfontbinder.h"
 #include "soundfontmanager.h"
+#include "toolregistry.h"
 #include <cmath>
 #include <vector>
 
@@ -233,4 +234,158 @@ TEST_CASE("SoundfontBinder sets -50%/+50% pan when binding stereo L/R samples") 
     REQUIRE(res.createdZones.size() == 2);
     CHECK(sm->get(res.createdZones[0], champ_pan).shValue == -500);
     CHECK(sm->get(res.createdZones[1], champ_pan).shValue == 500);
+}
+
+TEST_CASE("SoundfontBinder groups stereo zones in an instrument and edits them atomically") {
+    SfGuard sf("StereoZoneGroupingTest");
+    SoundfontManager *sm = sf.sm;
+
+    EltID sL = addSample(sm, sf.sf2Idx, "Snare_L", 60);
+    EltID sR = addSample(sm, sf.sf2Idx, "Snare_R", 60);
+    AttributeValue val{};
+    val.sfLinkValue = leftSample;
+    sm->set(sL, champ_sfSampleType, val);
+    val.wValue = static_cast<uint16_t>(sR.indexElt);
+    sm->set(sL, champ_wSampleLink, val);
+    val.sfLinkValue = rightSample;
+    sm->set(sR, champ_sfSampleType, val);
+    val.wValue = static_cast<uint16_t>(sL.indexElt);
+    sm->set(sR, champ_wSampleLink, val);
+
+    EltID mono = addSample(sm, sf.sf2Idx, "Kick", 36);
+    EltID inst = addInstrument(sm, sf.sf2Idx, "DrumKit");
+    sm->endEditing("fixture");
+
+    // Layer 1: bind Snare stereo pair (will be vel 1-63)
+    IdList snarePair;
+    snarePair.push_back(sL);
+    snarePair.push_back(sR);
+    BatchBindResult layer1 = SoundfontBinder::bindSamplesToInstrument(sm, sf.sf2Idx, snarePair, inst.indexElt);
+    REQUIRE(layer1.success);
+    REQUIRE(layer1.createdZones.size() == 2);
+
+    // Layer 2: bind Snare stereo pair again (will be vel 64-127) + bind mono sample
+    BatchBindResult layer2 = SoundfontBinder::bindSamplesToInstrument(sm, sf.sf2Idx, snarePair, inst.indexElt);
+    REQUIRE(layer2.success);
+    REQUIRE(layer2.createdZones.size() == 2);
+    BatchBindResult monoBind = SoundfontBinder::bindSamplesToInstrument(sm, sf.sf2Idx, IdList(mono), inst.indexElt);
+    REQUIRE(monoBind.success);
+
+    // Give Layer 1 and Layer 2 distinct velocity ranges via paired editor
+    AttributeValue vel1{};
+    vel1.rValue = {1, 63};
+    REQUIRE(SoundfontBinder::setZonePairGenerator(sm, layer1.createdZones[0], layer1.createdZones[1], champ_velRange, vel1));
+
+    AttributeValue vel2{};
+    vel2.rValue = {64, 127};
+    REQUIRE(SoundfontBinder::setZonePairGenerator(sm, layer2.createdZones[0], layer2.createdZones[1], champ_velRange, vel2));
+
+    // Verify paired edit preserves -500/+500 pan on both layers
+    CHECK(sm->get(layer1.createdZones[0], champ_pan).shValue == -500);
+    CHECK(sm->get(layer1.createdZones[1], champ_pan).shValue == 500);
+    CHECK(sm->get(layer2.createdZones[0], champ_velRange).rValue.byLo == 64);
+    CHECK(sm->get(layer2.createdZones[1], champ_velRange).rValue.byHi == 127);
+
+    // Single Undo reverts BOTH L and R of Layer 2 velocity edit together
+    REQUIRE(sm->isUndoable(sf.sf2Idx));
+    sm->undo(sf.sf2Idx);
+    CHECK_FALSE(sm->isSet(layer2.createdZones[0], champ_velRange));
+    CHECK_FALSE(sm->isSet(layer2.createdZones[1], champ_velRange));
+    sm->redo(sf.sf2Idx);
+    CHECK(sm->get(layer2.createdZones[0], champ_velRange).rValue.byLo == 64);
+    CHECK(sm->get(layer2.createdZones[1], champ_velRange).rValue.byLo == 64);
+
+    // Group instrument zones: 2 stereo groups + 1 standalone mono zone = 3 entries
+    const std::vector<StereoZoneEntry> grouped = SoundfontBinder::groupInstrumentZones(sm, sf.sf2Idx, inst.indexElt);
+    REQUIRE(grouped.size() == 3);
+    CHECK(grouped[0].isStereoPair);
+    CHECK(grouped[0].baseName == "Snare");
+    CHECK(grouped[0].primaryZoneId == layer1.createdZones[0]);
+    CHECK(grouped[0].partnerZoneId == layer1.createdZones[1]);
+    CHECK(grouped[1].isStereoPair);
+    CHECK(grouped[1].baseName == "Snare");
+    CHECK(grouped[1].primaryZoneId == layer2.createdZones[0]);
+    CHECK(grouped[1].partnerZoneId == layer2.createdZones[1]);
+    CHECK_FALSE(grouped[2].isStereoPair);
+    CHECK(grouped[2].primaryZoneId == monoBind.createdZones[0]);
+
+    // Paired reset resets keyRange/velRange on both L and R in 1 Undo step
+    REQUIRE(SoundfontBinder::resetZonePairGenerator(sm, layer1.createdZones[0], layer1.createdZones[1], champ_velRange));
+    CHECK_FALSE(sm->isSet(layer1.createdZones[0], champ_velRange));
+    CHECK_FALSE(sm->isSet(layer1.createdZones[1], champ_velRange));
+    sm->undo(sf.sf2Idx);
+    CHECK(sm->isSet(layer1.createdZones[0], champ_velRange));
+    CHECK(sm->isSet(layer1.createdZones[1], champ_velRange));
+
+    // Orphan single-channel zone (e.g. only L bound in another instrument) stays standalone
+    EltID instOrphan = addInstrument(sm, sf.sf2Idx, "OrphanKit");
+    sm->endEditing("fixture");
+    REQUIRE(SoundfontBinder::bindSamplesToInstrument(sm, sf.sf2Idx, IdList(sL), instOrphan.indexElt).success);
+    const std::vector<StereoZoneEntry> orphanGrouped = SoundfontBinder::groupInstrumentZones(sm, sf.sf2Idx, instOrphan.indexElt);
+    REQUIRE(orphanGrouped.size() == 1);
+    CHECK_FALSE(orphanGrouped[0].isStereoPair);
+}
+
+TEST_CASE("SoundfontBinder handles linkedSample, R-before-L order, negative indices, and tool deduplication") {
+    SfGuard sf("StereoEdgeAndToolDedupTest");
+    SoundfontManager *sm = sf.sm;
+
+    EltID s1 = addSample(sm, sf.sf2Idx, "Pad_A", 60);
+    EltID s2 = addSample(sm, sf.sf2Idx, "Pad_B", 60);
+    AttributeValue val{};
+    val.sfLinkValue = linkedSample;
+    sm->set(s1, champ_sfSampleType, val);
+    sm->set(s2, champ_sfSampleType, val);
+    val.wValue = static_cast<uint16_t>(s2.indexElt);
+    sm->set(s1, champ_wSampleLink, val);
+    val.wValue = static_cast<uint16_t>(s1.indexElt);
+    sm->set(s2, champ_wSampleLink, val);
+
+    EltID inst = addInstrument(sm, sf.sf2Idx, "LushPad");
+    sm->endEditing("fixture");
+
+    // Bind R-equivalent sample before L-equivalent sample
+    IdList rBeforeL;
+    rBeforeL.push_back(s2);
+    rBeforeL.push_back(s1);
+    BatchBindResult bindRes = SoundfontBinder::bindSamplesToInstrument(sm, sf.sf2Idx, rBeforeL, inst.indexElt);
+    REQUIRE(bindRes.success);
+    REQUIRE(bindRes.createdZones.size() == 2);
+
+    const std::vector<StereoZoneEntry> entries = SoundfontBinder::groupInstrumentZones(sm, sf.sf2Idx, inst.indexElt);
+    REQUIRE(entries.size() == 1);
+    CHECK(entries[0].isStereoPair);
+    CHECK(entries[0].primaryZoneId == bindRes.createdZones[1]);
+    CHECK(entries[0].partnerZoneId == bindRes.createdZones[0]);
+
+    EltID foundPrimary(elementUnknown), foundPartner(elementUnknown);
+    CHECK(SoundfontBinder::findStereoPartnerZone(sm, bindRes.createdZones[0], &foundPrimary, &foundPartner));
+    CHECK(foundPrimary == entries[0].primaryZoneId);
+    CHECK(foundPartner == entries[0].partnerZoneId);
+
+    // Negative / invalid zone indices must be rejected cleanly
+    AttributeValue v{};
+    v.rValue = {10, 100};
+    CHECK_FALSE(SoundfontBinder::setZonePairGenerator(sm, EltID(elementInstSmpl, sf.sf2Idx, inst.indexElt, -1), EltID(elementUnknown), champ_velRange, v));
+    CHECK_FALSE(SoundfontBinder::setZonePairGenerator(sm, EltID(elementInstSmpl, sf.sf2Idx, -1, 0), EltID(elementUnknown), champ_velRange, v));
+    CHECK_FALSE(SoundfontBinder::resetZonePairGenerator(sm, EltID(elementInstSmpl, sf.sf2Idx, inst.indexElt, -1), EltID(elementUnknown), champ_velRange));
+
+    // Running Instrument batch tools with both [zoneL, zoneR] from a Stereo Zone Group applies ONCE, not twice
+    IdList stereoZoneSel;
+    stereoZoneSel.push_back(entries[0].primaryZoneId);
+    stereoZoneSel.push_back(entries[0].partnerZoneId);
+
+    ToolRegistry reg;
+    ITool * transpose = reg.findById("transpose_instrument");
+    REQUIRE(transpose != nullptr);
+    ToolParamValues params = ToolParamValues::defaultsFrom(transpose->parameters());
+    params.setDouble("semitones", 5.0);
+    params.setBool("adapt_key_ranges", false);
+    const ToolResult tRes = reg.runTool("transpose_instrument", sm, stereoZoneSel, params, true);
+    CHECK(tRes.success);
+    CHECK(tRes.modified);
+    CHECK(tRes.message == "Transposed 1 instrument(s).");
+    // Sample original pitch is 60; +5 semitones transpose sets overridingRootKey = 60 - 5 = 55 (not 50!)
+    CHECK(sm->get(entries[0].primaryZoneId, champ_overridingRootKey).wValue == 55);
+    CHECK(sm->get(entries[0].partnerZoneId, champ_overridingRootKey).wValue == 55);
 }

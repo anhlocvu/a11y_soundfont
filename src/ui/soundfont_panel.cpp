@@ -143,7 +143,12 @@ SoundfontPanel::SoundfontPanel(wxWindow * parent,
     _instPrstHeader->SetSizer(hdrRow);
     _btnApplyItemHeader->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { applyHeaderProperties(); });
 
-    _genPanel = new GeneratorTablePanel(_mappingWrapper, _sm, _onAnnounce);
+    _genPanel = new GeneratorTablePanel(
+        _mappingWrapper, _sm, _onAnnounce,
+        [this](const EltID &id) {
+            if (_treePanel != nullptr)
+                _treePanel->refreshSamplePresentation(id);
+        });
     mapSizer->Add(_instPrstHeader, 0, wxALL | wxEXPAND, 6);
     mapSizer->Add(_genPanel, 1, wxEXPAND);
     _mappingWrapper->SetSizer(mapSizer);
@@ -249,10 +254,16 @@ void SoundfontPanel::onTreeSelectionChanged(const EltID &id)
     case elementInstSmpl:
     case elementPrst:
     case elementPrstInst:
+    {
+        const EltID partner = (id.typeElement == elementInstSmpl && _treePanel != nullptr &&
+                               _treePanel->isStereoGroupSelected())
+            ? _treePanel->selectedStereoPartner()
+            : EltID(elementUnknown);
         loadHeaderProperties(id);
-        _genPanel->loadElement(id);
+        _genPanel->loadElement(id, partner);
         showDetailPane(_mappingWrapper);
         break;
+    }
     default:
         loadGeneralMetadata();
         showDetailPane(_generalPane);
@@ -563,7 +574,12 @@ void SoundfontPanel::bindSelectedSampleToInstrument()
     {
         if (_treePanel != nullptr)
             _treePanel->unmarkIds(sel);
-        refreshAll(res.createdZones.empty() ? EltID(elementInst, _sf2Index, targetInstIdx) : res.createdZones.front());
+        const EltID targetSel = res.createdZones.empty()
+            ? EltID(elementInst, _sf2Index, targetInstIdx)
+            : res.createdZones.front();
+        const bool targetIsStereoGroup = !res.createdZones.empty() &&
+            SoundfontBinder::findStereoPartnerZone(_sm, targetSel);
+        refreshAll(targetSel, targetIsStereoGroup);
     }
     else if (autoCreatedInst)
     {
@@ -700,11 +716,29 @@ void SoundfontPanel::duplicateSelectedElement()
     if (_sm == nullptr)
         return;
     const EltID id = selectedId();
-    if (id.typeElement != elementSmpl && id.typeElement != elementInst && id.typeElement != elementPrst)
+    if (id.typeElement != elementSmpl && id.typeElement != elementInst &&
+        id.typeElement != elementInstSmpl && id.typeElement != elementPrst)
     {
         if (_onAnnounce)
-            _onAnnounce("Select a Sample, Instrument, or Preset to duplicate.");
+            _onAnnounce("Select a Sample, Instrument, Zone, or Preset to duplicate.");
         return;
+    }
+
+    if (id.typeElement == elementInstSmpl && _treePanel != nullptr && _treePanel->isStereoGroupSelected())
+    {
+        EltID partnerId = _treePanel->selectedStereoPartner();
+        if (partnerId.typeElement == elementInstSmpl && _sm->isValid(partnerId))
+        {
+            Duplicator dup;
+            dup.setNonInteractive();
+            const EltID copyL = dup.duplicate(id);
+            dup.duplicate(partnerId);
+            _sm->endEditing("element:duplicate");
+            refreshAll(copyL, true);
+            if (_onAnnounce)
+                _onAnnounce("Stereo zone group duplicated.");
+            return;
+        }
     }
 
     if (id.typeElement == elementSmpl && _treePanel != nullptr && _treePanel->isStereoGroupSelected())

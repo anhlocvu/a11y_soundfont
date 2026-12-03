@@ -82,12 +82,14 @@ private:
     wxString shortElementName(const wxTreeItemId &item) const;
     wxString shortElementName(const EltID &id) const;
     void updateItemPresentation(const wxTreeItemId &item);
+    void refreshSubtreePresentation(const wxTreeItemId &node);
     void collectMarkedInSubtree(const wxTreeItemId &node, IdList &out) const;
     size_t visibleMarkedCount() const;
     void toggleMarkCurrent();
     void rangeSelectStep(bool moveDown);
     void selectAllInCurrentGroup();
     void scheduleRebuild();
+    void schedulePairVerify(int instIdx);
     wxTreeItemId findItemById(const EltID &id, bool preferStereoGroup = false) const;
 
     SoundfontManager * _sm;
@@ -104,7 +106,7 @@ private:
     std::function<void(const wxString &)> _onAnnounce;
 
     std::map<std::string, wxTreeItemId> _itemMap;
-    std::map<std::string, wxTreeItemId> _groupMapBySampleKey;
+    std::map<std::string, wxTreeItemId> _groupMapByMemberKey;
     std::set<std::string> _expandedKeys;
     std::set<std::string> _markedKeys;
     std::set<std::string> _rangePreKeys;
@@ -115,6 +117,8 @@ private:
     bool _pendingRestoreGroup = false;
     uint64_t _rebuildGeneration = 0;
     bool _rebuildPending = false;
+    std::set<int> _pendingPairCheckInsts;
+    bool _pairVerifyPending = false;
     bool _ignoreSelectionEvents = false;
 };
 

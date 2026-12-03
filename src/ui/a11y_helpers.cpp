@@ -17,6 +17,9 @@
 static const GUID kLiveSettingPropGuid = {
     0xc12bcd8e, 0x2a8e, 0x4950, {0x8a, 0xe7, 0x36, 0x25, 0x11, 0x1d, 0x58, 0xeb}
 };
+static const GUID kAccNamePropGuid = {
+    0x608d3df8, 0x8128, 0x4aa7, {0xa4, 0x28, 0xf5, 0x5e, 0x49, 0x26, 0x72, 0x91}
+};
 static const CLSID kClsidAccPropServices = {
     0xb5f8350b, 0x0548, 0x48b1, {0xa6, 0xee, 0x88, 0xbd, 0x00, 0xb4, 0xa5, 0xe7}
 };
@@ -119,12 +122,39 @@ static wxString cleanLabelForUia(const wxString &labelText)
     return clean;
 }
 
+static bool setHwndAccName(wxWindow * window, const wxString &name)
+{
+#ifdef __WXMSW__
+    if (window == nullptr || name.IsEmpty())
+        return false;
+    HWND hwnd = static_cast<HWND>(window->GetHandle());
+    if (hwnd == nullptr)
+        return false;
+    IAccPropServices * accProp = nullptr;
+    if (SUCCEEDED(::CoCreateInstance(kClsidAccPropServices, nullptr, CLSCTX_INPROC_SERVER,
+                                     kIidIAccPropServices, reinterpret_cast<void **>(&accProp))) &&
+        accProp != nullptr)
+    {
+        const HRESULT hr = accProp->SetHwndPropStr(hwnd, OBJID_CLIENT, CHILDID_SELF,
+                                                   kAccNamePropGuid, name.wc_str());
+        accProp->Release();
+        return SUCCEEDED(hr);
+    }
+#else
+    (void)window;
+    (void)name;
+#endif
+    return false;
+}
+
 void setAccessibleName(wxWindow * window, const wxString &name, wxAccRole roleOverride)
 {
     if (window == nullptr)
         return;
     window->SetName(name);
 #if wxUSE_ACCESSIBILITY
+    if (dynamic_cast<wxTextCtrl *>(window) != nullptr && roleOverride == wxROLE_NONE && setHwndAccName(window, name))
+        return;
     window->SetAccessible(new NamedWindowAccessible(window, name, roleOverride));
     // Propagate name to composite child edit boxes (e.g. wxSpinCtrlDouble / wxSpinCtrl inner wxTextCtrl)
     for (wxWindow * child : window->GetChildren())
@@ -132,7 +162,8 @@ void setAccessibleName(wxWindow * window, const wxString &name, wxAccRole roleOv
         if (dynamic_cast<wxTextCtrl *>(child) != nullptr)
         {
             child->SetName(name);
-            child->SetAccessible(new NamedWindowAccessible(child, name, wxROLE_NONE));
+            if (!setHwndAccName(child, name))
+                child->SetAccessible(new NamedWindowAccessible(child, name, wxROLE_NONE));
         }
     }
 #else

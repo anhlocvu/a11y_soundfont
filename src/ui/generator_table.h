@@ -22,14 +22,16 @@ class GeneratorTablePanel : public wxPanel
 public:
     GeneratorTablePanel(wxWindow * parent,
                         SoundfontManager * sm,
-                        std::function<void(const wxString &)> onAnnounce);
+                        std::function<void(const wxString &)> onAnnounce,
+                        std::function<void(const EltID &)> onElementEdited = nullptr);
 
-    void loadElement(const EltID &id);
+    void loadElement(const EltID &id, const EltID &partnerId = EltID(elementUnknown));
     void focusPrimaryControl();
 
 private:
     void populateGenerators();
     void populateModulators();
+    void finishGeneratorChange(bool pairedMode, const EltID &targetId);
     void editGeneratorAtRow(long row);
     void resetGeneratorAtRow(long row);
     void addModulator();
@@ -43,11 +45,14 @@ private:
 
     SoundfontManager * _sm;
     std::function<void(const wxString &)> _onAnnounce;
+    std::function<void(const EltID &)> _onElementEdited;
     EltID _elementId;
     EltID _globalId;
     EltID _zoneId;
+    EltID _partnerZoneId;
     bool _isPrst = false;
     bool _hasZone = false;
+    bool _hasPartnerZone = false;
 
     wxStaticText * _lblHeader = nullptr;
     wxNotebook * _tabs = nullptr;
@@ -55,7 +60,15 @@ private:
     wxListCtrl * _modList = nullptr;
 
     std::vector<AttributeType> _genFields;
-    std::vector<int> _modIndices;
+
+    struct ModRowEntry
+    {
+        EltID ownerZoneId{elementUnknown};
+        int modIndex = -1;
+        int partnerModIndex = -1;
+        bool isRightOnly = false;
+    };
+    std::vector<ModRowEntry> _modRows;
 };
 
 #endif // GENERATOR_TABLE_H

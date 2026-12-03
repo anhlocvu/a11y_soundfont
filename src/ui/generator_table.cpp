@@ -7,6 +7,8 @@
 #include "a11y_helpers.h"
 #include "attribute.h"
 #include "keynamemanager.h"
+#include "sampleutils.h"
+#include "soundfontbinder.h"
 #include "soundfontmanager.h"
 #include "utils.h"
 #include <wx/spinctrl.h>
@@ -43,17 +45,71 @@ const std::vector<AttributeType> kPrstGenerators = {
     champ_delayVibLFO, champ_freqVibLFO, champ_vibLfoToPitch,
     champ_chorusEffectsSend, champ_reverbEffectsSend
 };
+
+bool zoneAttributeValuesEqual(AttributeType champ, bool setA, AttributeValue a, bool setB, AttributeValue b)
+{
+    if (setA != setB)
+        return false;
+    if (!setA)
+        return true;
+    if (champ == champ_keyRange || champ == champ_velRange)
+        return a.rValue.byLo == b.rValue.byLo && a.rValue.byHi == b.rValue.byHi;
+    return a.wValue == b.wValue;
+}
+
+ModulatorData readModulatorData(SoundfontManager * sm, const EltID &modId)
+{
+    ModulatorData mod;
+    mod.srcOper = sm->get(modId, champ_sfModSrcOper).sfModValue;
+    mod.amtSrcOper = sm->get(modId, champ_sfModAmtSrcOper).sfModValue;
+    mod.destOper = sm->get(modId, champ_sfModDestOper).wValue;
+    mod.amount = sm->get(modId, champ_modAmount).shValue;
+    return mod;
+}
+
+int findMatchingPartnerModulator(SoundfontManager * sm,
+                                 const EltID &partnerZoneId,
+                                 const ModulatorData &refMod)
+{
+    if (sm == nullptr)
+        return -1;
+    EltID query = partnerZoneId;
+    query.typeElement = elementInstSmplMod;
+    const std::vector<int> siblings = sm->getSiblings(query);
+    int fallbackMatch = -1;
+    for (int idx : siblings)
+    {
+        EltID modId = query;
+        modId.indexMod = idx;
+        if (!sm->isValid(modId))
+            continue;
+        const ModulatorData candidate = readModulatorData(sm, modId);
+        if (candidate.srcOper == refMod.srcOper &&
+            candidate.amtSrcOper == refMod.amtSrcOper &&
+            candidate.destOper == refMod.destOper)
+        {
+            if (candidate.amount == refMod.amount)
+                return idx;
+            if (fallbackMatch < 0)
+                fallbackMatch = idx;
+        }
+    }
+    return fallbackMatch;
+}
 } // namespace
 
 GeneratorTablePanel::GeneratorTablePanel(wxWindow * parent,
                                          SoundfontManager * sm,
-                                         std::function<void(const wxString &)> onAnnounce) :
+                                         std::function<void(const wxString &)> onAnnounce,
+                                         std::function<void(const EltID &)> onElementEdited) :
     wxPanel(parent, wxID_ANY),
     _sm(sm),
     _onAnnounce(std::move(onAnnounce)),
+    _onElementEdited(std::move(onElementEdited)),
     _elementId(elementUnknown),
     _globalId(elementUnknown),
-    _zoneId(elementUnknown)
+    _zoneId(elementUnknown),
+    _partnerZoneId(elementUnknown)
 {
     SetName("Generator and Modulator Editor Pane");
     A11y::applySystemTheme(this);
@@ -181,7 +237,7 @@ void GeneratorTablePanel::focusPrimaryControl()
         _modList->SetFocus();
 }
 
-void GeneratorTablePanel::loadElement(const EltID &id)
+void GeneratorTablePanel::loadElement(const EltID &id, const EltID &partnerId)
 {
     _elementId = id;
     _isPrst = id.isPrst();
@@ -189,10 +245,38 @@ void GeneratorTablePanel::loadElement(const EltID &id)
     _globalId = EltID(_isPrst ? elementPrst : elementInst, id.indexSf2, id.indexElt);
     _zoneId = _hasZone ? id : EltID(elementUnknown);
 
-    if (_sm != nullptr && _sm->isValid(_globalId))
+    const bool validBaseIndices = (id.indexSf2 >= 0 && id.indexElt >= 0 && (!_hasZone || id.indexElt2 >= 0));
+    EltID partnerCopy = partnerId;
+    _hasPartnerZone = (validBaseIndices && _hasZone && !_isPrst && _sm != nullptr &&
+                       partnerId.typeElement == elementInstSmpl &&
+                       partnerId.indexSf2 >= 0 && partnerId.indexElt >= 0 && partnerId.indexElt2 >= 0 &&
+                       partnerId != id && _sm->isValid(partnerCopy));
+    _partnerZoneId = _hasPartnerZone ? partnerId : EltID(elementUnknown);
+
+    if (validBaseIndices && _sm != nullptr && _sm->isValid(_globalId))
     {
         const std::string parentName = _sm->getQstr(_globalId, champ_name);
-        if (_hasZone)
+        if (_hasZone && _hasPartnerZone)
+        {
+            std::string baseName;
+            if (_sm->isSet(_zoneId, champ_sampleID) && _sm->isSet(_partnerZoneId, champ_sampleID))
+            {
+                const EltID smplL(elementSmpl, _zoneId.indexSf2, _sm->get(_zoneId, champ_sampleID).wValue);
+                const EltID smplR(elementSmpl, _partnerZoneId.indexSf2, _sm->get(_partnerZoneId, champ_sampleID).wValue);
+                EltID cL = smplL, cR = smplR;
+                if (_sm->isValid(cL) && _sm->isValid(cR))
+                    baseName = SampleUtils::deriveStereoBaseName(_sm->getQstr(smplL, champ_name),
+                                                                 _sm->getQstr(smplR, champ_name));
+            }
+            if (baseName.empty())
+                baseName = "Stereo Pair";
+            _lblHeader->SetLabel(wxString::Format("Editing Instrument: %s (Stereo Zone: %s, Zones #%d & #%d)",
+                                                  A11y::toWx(parentName),
+                                                  A11y::toWx(baseName),
+                                                  _zoneId.indexElt2,
+                                                  _partnerZoneId.indexElt2));
+        }
+        else if (_hasZone)
         {
             _lblHeader->SetLabel(wxString::Format("Editing %s: %s (Selected Zone #%d)",
                                                   _isPrst ? "Preset" : "Instrument",
@@ -311,10 +395,32 @@ void GeneratorTablePanel::populateGenerators()
         const bool zSet = _hasZone && _sm->isValid(_zoneId) && _sm->isSet(_zoneId, champ);
         const AttributeValue zVal = zSet ? _sm->get(_zoneId, champ) : AttributeValue{};
 
+        wxString zoneColText = "-";
+        if (_hasZone)
+        {
+            if (_hasPartnerZone && _sm->isValid(_partnerZoneId))
+            {
+                const bool pSet = _sm->isSet(_partnerZoneId, champ);
+                const AttributeValue pVal = pSet ? _sm->get(_partnerZoneId, champ) : AttributeValue{};
+                if (zoneAttributeValuesEqual(champ, zSet, zVal, pSet, pVal))
+                {
+                    zoneColText = A11y::toWx(formatGeneratorValue(champ, zSet, zVal, _isPrst));
+                }
+                else
+                {
+                    zoneColText = A11y::toWx("Mixed (L: " + formatGeneratorValue(champ, zSet, zVal, _isPrst) +
+                                             ", R: " + formatGeneratorValue(champ, pSet, pVal, _isPrst) + ")");
+                }
+            }
+            else
+            {
+                zoneColText = A11y::toWx(formatGeneratorValue(champ, zSet, zVal, _isPrst));
+            }
+        }
+
         const long row = _genList->InsertItem(static_cast<long>(i), A11y::toWx(desc));
         _genList->SetItem(row, 1, A11y::toWx(formatGeneratorValue(champ, gSet, gVal, _isPrst)));
-        _genList->SetItem(row, 2, _hasZone ? A11y::toWx(formatGeneratorValue(champ, zSet, zVal, _isPrst))
-                                           : wxString("-"));
+        _genList->SetItem(row, 2, zoneColText);
         wxString hint = (champ == champ_keyRange) ? "e.g. C2-C5 or 36-72"
                       : (champ == champ_velRange) ? "e.g. 0-127"
                       : (champ == champ_sampleModes) ? "0=None, 1=Loop, 3=Sustain"
@@ -331,6 +437,17 @@ void GeneratorTablePanel::populateGenerators()
     }
 }
 
+void GeneratorTablePanel::finishGeneratorChange(bool pairedMode, const EltID &targetId)
+{
+    populateGenerators();
+    if (_onElementEdited)
+    {
+        _onElementEdited(targetId);
+        if (pairedMode)
+            _onElementEdited(_partnerZoneId);
+    }
+}
+
 void GeneratorTablePanel::editGeneratorAtRow(long row)
 {
     if (_sm == nullptr || row < 0 || row >= static_cast<long>(_genFields.size()))
@@ -338,15 +455,31 @@ void GeneratorTablePanel::editGeneratorAtRow(long row)
 
     const AttributeType champ = _genFields[static_cast<size_t>(row)];
     EltID targetId = _hasZone ? _zoneId : _globalId;
-    if (!_sm->isValid(targetId))
+    if (targetId.indexSf2 < 0 || targetId.indexElt < 0 || (_hasZone && targetId.indexElt2 < 0) || !_sm->isValid(targetId))
         return;
 
+    const bool pairedMode = (_hasZone && _hasPartnerZone &&
+                             _partnerZoneId.indexSf2 >= 0 && _partnerZoneId.indexElt >= 0 && _partnerZoneId.indexElt2 >= 0 &&
+                             _sm->isValid(_partnerZoneId));
     const std::string paramName = Attribute::getDescription(champ, _isPrst);
     const bool isSet = _sm->isSet(targetId, champ);
-    std::string initialStr;
-    if (isSet)
+    const AttributeValue cur = isSet ? _sm->get(targetId, champ) : AttributeValue{};
+    bool useInitialValue = isSet;
+    bool isMixed = false;
+    bool pSet = false;
+    AttributeValue pCur{};
+    if (pairedMode)
     {
-        const AttributeValue cur = _sm->get(targetId, champ);
+        pSet = _sm->isSet(_partnerZoneId, champ);
+        pCur = pSet ? _sm->get(_partnerZoneId, champ) : AttributeValue{};
+        const bool equal = zoneAttributeValuesEqual(champ, isSet, cur, pSet, pCur);
+        useInitialValue = isSet && equal;
+        isMixed = !equal;
+    }
+
+    std::string initialStr;
+    if (useInitialValue)
+    {
         if (champ == champ_keyRange || champ == champ_velRange)
             initialStr = std::to_string(cur.rValue.byLo) + "-" + std::to_string(cur.rValue.byHi);
         else if (champ == champ_overridingRootKey)
@@ -361,8 +494,23 @@ void GeneratorTablePanel::editGeneratorAtRow(long row)
     A11y::installSysColourHandler(&dlg);
     auto * sizer = new wxBoxSizer(wxVERTICAL);
 
-    const wxString targetStr = _hasZone ? "Selected Zone" : "Global Zone";
-    auto * targetLbl = new wxStaticText(&dlg, wxID_ANY, wxString::Format("Target: %s", targetStr));
+    const wxString targetStr = _hasZone
+        ? (pairedMode ? wxString("Stereo Zone (L + R)") : wxString("Selected Zone"))
+        : wxString("Global Zone");
+    wxString targetMsg = wxString::Format("Target: %s", targetStr);
+    if (isMixed)
+    {
+        targetMsg += A11y::toWx("\nCurrent values: L = " + formatGeneratorValue(champ, isSet, cur, _isPrst) +
+                                ", R = " + formatGeneratorValue(champ, pSet, pCur, _isPrst));
+        targetMsg += "\nEntering a value applies to both L and R zones (leave blank to keep Mixed, or press Del in table to reset).";
+    }
+    else
+    {
+        targetMsg += "\nLeave blank to reset to unset (or press Del in table).";
+    }
+    if (pairedMode && champ == champ_pan)
+        targetMsg += "\nNote: Setting Pan applies the same value to both L and R zones.";
+    auto * targetLbl = new wxStaticText(&dlg, wxID_ANY, targetMsg);
     sizer->Add(targetLbl, 0, wxALL, 10);
 
     auto * grid = new wxFlexGridSizer(2, 8, 8);
@@ -387,23 +535,45 @@ void GeneratorTablePanel::editGeneratorAtRow(long row)
         const std::string input = A11y::toUtf8(txtValue->GetValue());
         if (input.empty())
         {
-            _sm->reset(targetId, champ);
-            _sm->endEditing("generator_table:reset");
-            populateGenerators();
-            statusMsg = wxString::Format("%s reset to unset.", A11y::toWx(paramName));
+            if (isMixed)
+            {
+                statusMsg = wxString::Format("%s Mixed values kept unchanged (press Del to reset both zones).",
+                                             A11y::toWx(paramName));
+                break;
+            }
+            if (pairedMode)
+                SoundfontBinder::resetZonePairGenerator(_sm, _zoneId, _partnerZoneId, champ, true, "generator_table:reset");
+            else
+            {
+                _sm->reset(targetId, champ);
+                _sm->endEditing("generator_table:reset");
+            }
+            finishGeneratorChange(pairedMode, targetId);
+            statusMsg = pairedMode
+                ? wxString::Format("%s reset to unset for both L and R zones.", A11y::toWx(paramName))
+                : wxString::Format("%s reset to unset.", A11y::toWx(paramName));
             break;
         }
         if (parseGeneratorInput(champ, _isPrst, input, parsed))
         {
-            _sm->set(targetId, champ, parsed);
-            _sm->endEditing("generator_table:edit");
-            populateGenerators();
-            statusMsg = wxString::Format("%s set to %s.",
-                                         A11y::toWx(paramName),
-                                         A11y::toWx(formatGeneratorValue(champ, true, parsed, _isPrst)));
+            if (pairedMode)
+                SoundfontBinder::setZonePairGenerator(_sm, _zoneId, _partnerZoneId, champ, parsed, true, "generator_table:edit");
+            else
+            {
+                _sm->set(targetId, champ, parsed);
+                _sm->endEditing("generator_table:edit");
+            }
+            finishGeneratorChange(pairedMode, targetId);
+            statusMsg = pairedMode
+                ? wxString::Format("%s set to %s for both L and R zones.",
+                                   A11y::toWx(paramName),
+                                   A11y::toWx(formatGeneratorValue(champ, true, parsed, _isPrst)))
+                : wxString::Format("%s set to %s.",
+                                   A11y::toWx(paramName),
+                                   A11y::toWx(formatGeneratorValue(champ, true, parsed, _isPrst)));
             break;
         }
-        wxMessageBox(wxString::Format("Invalid format for %s. Leave blank to unset.", A11y::toWx(paramName)),
+        wxMessageBox(wxString::Format("Invalid format for %s.", A11y::toWx(paramName)),
                      "Invalid Generator Value", wxOK | wxICON_WARNING, &dlg);
         txtValue->SetFocus();
         txtValue->SelectAll();
@@ -421,15 +591,27 @@ void GeneratorTablePanel::resetGeneratorAtRow(long row)
 
     const AttributeType champ = _genFields[static_cast<size_t>(row)];
     EltID targetId = _hasZone ? _zoneId : _globalId;
-    if (!_sm->isValid(targetId))
+    if (targetId.indexSf2 < 0 || targetId.indexElt < 0 || (_hasZone && targetId.indexElt2 < 0) || !_sm->isValid(targetId))
         return;
 
-    _sm->reset(targetId, champ);
-    _sm->endEditing("generator_table:reset");
-    populateGenerators();
+    const bool pairedMode = (_hasZone && _hasPartnerZone &&
+                             _partnerZoneId.indexSf2 >= 0 && _partnerZoneId.indexElt >= 0 && _partnerZoneId.indexElt2 >= 0 &&
+                             _sm->isValid(_partnerZoneId));
+    if (pairedMode)
+        SoundfontBinder::resetZonePairGenerator(_sm, _zoneId, _partnerZoneId, champ, true, "generator_table:reset");
+    else
+    {
+        _sm->reset(targetId, champ);
+        _sm->endEditing("generator_table:reset");
+    }
+    finishGeneratorChange(pairedMode, targetId);
     A11y::restoreListFocus(_genList, row);
     if (_onAnnounce)
-        _onAnnounce(wxString::Format("%s reset.", A11y::toWx(Attribute::getDescription(champ, _isPrst))));
+    {
+        _onAnnounce(pairedMode
+            ? wxString::Format("%s reset for both L and R zones.", A11y::toWx(Attribute::getDescription(champ, _isPrst)))
+            : wxString::Format("%s reset.", A11y::toWx(Attribute::getDescription(champ, _isPrst))));
+    }
 }
 
 std::string GeneratorTablePanel::describeModulatorSource(SFModulator mod)
@@ -459,15 +641,24 @@ void GeneratorTablePanel::populateModulators()
     if (_modList == nullptr || _sm == nullptr)
         return;
 
+    const long prevSel = _modList->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
     _modList->Freeze();
     _modList->DeleteAllItems();
-    _modIndices.clear();
+    _modRows.clear();
 
     const ElementType modType = _hasZone
         ? (_isPrst ? elementPrstInstMod : elementInstSmplMod)
         : (_isPrst ? elementPrstMod : elementInstMod);
     EltID parentForMod = _hasZone ? _zoneId : _globalId;
+    if (parentForMod.indexSf2 < 0 || parentForMod.indexElt < 0 || (_hasZone && parentForMod.indexElt2 < 0))
+    {
+        _modList->Thaw();
+        return;
+    }
     parentForMod.typeElement = modType;
+
+    const bool pairedMode = (_hasZone && _hasPartnerZone && _sm->isValid(_partnerZoneId));
+    std::vector<int> matchedPartnerMods;
 
     const std::vector<int> siblings = _sm->getSiblings(parentForMod);
     for (int modIdx : siblings)
@@ -476,20 +667,74 @@ void GeneratorTablePanel::populateModulators()
         modId.indexMod = modIdx;
         if (!_sm->isValid(modId))
             continue;
-        ModulatorData mod{};
-        mod.srcOper = _sm->get(modId, champ_sfModSrcOper).sfModValue;
-        mod.amtSrcOper = _sm->get(modId, champ_sfModAmtSrcOper).sfModValue;
-        mod.destOper = static_cast<AttributeType>(_sm->get(modId, champ_sfModDestOper).wValue);
-        mod.amount = _sm->get(modId, champ_modAmount).shValue;
+        ModulatorData mod = readModulatorData(_sm, modId);
+
+        std::string destText = describeModulatorRow(mod, _isPrst);
+        std::string amtText = std::to_string(mod.amount);
+        int partnerModIdx = -1;
+        if (pairedMode)
+        {
+            partnerModIdx = findMatchingPartnerModulator(_sm, _partnerZoneId, mod);
+            if (partnerModIdx >= 0)
+            {
+                matchedPartnerMods.push_back(partnerModIdx);
+                EltID pModId = _partnerZoneId;
+                pModId.typeElement = elementInstSmplMod;
+                pModId.indexMod = partnerModIdx;
+                const int16_t pAmt = _sm->get(pModId, champ_modAmount).shValue;
+                if (pAmt == mod.amount)
+                {
+                    destText += " [L+R]";
+                }
+                else
+                {
+                    destText += " [L+R Mixed]";
+                    amtText = "L: " + std::to_string(mod.amount) + ", R: " + std::to_string(pAmt);
+                }
+            }
+            else
+            {
+                destText += " [L only]";
+            }
+        }
 
         const long r = _modList->InsertItem(_modList->GetItemCount(), wxString::Format("%d", modIdx));
         _modList->SetItem(r, 1, A11y::toWx(describeModulatorSource(mod.srcOper)));
         _modList->SetItem(r, 2, A11y::toWx(describeModulatorSource(mod.amtSrcOper)));
-        _modList->SetItem(r, 3, A11y::toWx(describeModulatorRow(mod, _isPrst)));
-        _modList->SetItem(r, 4, wxString::Format("%d", mod.amount));
-        _modIndices.push_back(modIdx);
+        _modList->SetItem(r, 3, A11y::toWx(destText));
+        _modList->SetItem(r, 4, A11y::toWx(amtText));
+        _modRows.push_back({parentForMod, modIdx, partnerModIdx, false});
     }
+
+    if (pairedMode)
+    {
+        EltID partnerModParent = _partnerZoneId;
+        partnerModParent.typeElement = elementInstSmplMod;
+        for (int pModIdx : _sm->getSiblings(partnerModParent))
+        {
+            if (std::find(matchedPartnerMods.begin(), matchedPartnerMods.end(), pModIdx) != matchedPartnerMods.end())
+                continue;
+            EltID pModId = partnerModParent;
+            pModId.indexMod = pModIdx;
+            if (!_sm->isValid(pModId))
+                continue;
+            ModulatorData mod = readModulatorData(_sm, pModId);
+            const long r = _modList->InsertItem(_modList->GetItemCount(), wxString::Format("R%d", pModIdx));
+            _modList->SetItem(r, 1, A11y::toWx(describeModulatorSource(mod.srcOper)));
+            _modList->SetItem(r, 2, A11y::toWx(describeModulatorSource(mod.amtSrcOper)));
+            _modList->SetItem(r, 3, A11y::toWx(describeModulatorRow(mod, _isPrst) + " [R only]"));
+            _modList->SetItem(r, 4, wxString::Format("%d", mod.amount));
+            _modRows.push_back({partnerModParent, pModIdx, -1, true});
+        }
+    }
+
     _modList->Thaw();
+    if (_modList->GetItemCount() > 0)
+    {
+        const long targetRow = (prevSel >= 0 && prevSel < _modList->GetItemCount()) ? prevSel : 0;
+        _modList->SetItemState(targetRow, wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED,
+                               wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED);
+    }
 }
 
 void GeneratorTablePanel::addModulator()
@@ -515,21 +760,45 @@ void GeneratorTablePanel::addModulator()
     _sm->set(newId, champ_modAmount, v);
 
     populateModulators();
-    const long lastRow = _modList->GetItemCount() - 1;
-    A11y::restoreListFocus(_modList, lastRow);
-    if (editModulatorAtRow(lastRow, false))
+    long createdRow = _modList->GetItemCount() - 1;
+    for (long i = 0; i < static_cast<long>(_modRows.size()); ++i)
     {
+        if (!_modRows[static_cast<size_t>(i)].isRightOnly && _modRows[static_cast<size_t>(i)].modIndex == createdIdx)
+        {
+            createdRow = i;
+            break;
+        }
+    }
+    A11y::restoreListFocus(_modList, createdRow);
+    if (editModulatorAtRow(createdRow, false))
+    {
+        bool partnerAdded = false;
+        if (_hasZone && _hasPartnerZone && _sm->isValid(_partnerZoneId))
+        {
+            EltID partnerMod = _partnerZoneId;
+            partnerMod.typeElement = elementInstSmplMod;
+            const int partnerCreated = _sm->add(partnerMod);
+            if (partnerCreated >= 0)
+            {
+                partnerMod.indexMod = partnerCreated;
+                _sm->set(partnerMod, champ_sfModSrcOper, _sm->get(newId, champ_sfModSrcOper));
+                _sm->set(partnerMod, champ_sfModAmtSrcOper, _sm->get(newId, champ_sfModAmtSrcOper));
+                _sm->set(partnerMod, champ_sfModDestOper, _sm->get(newId, champ_sfModDestOper));
+                _sm->set(partnerMod, champ_modAmount, _sm->get(newId, champ_modAmount));
+                partnerAdded = true;
+            }
+        }
         _sm->endEditing("modulator:add");
         populateModulators();
-        A11y::restoreListFocus(_modList, lastRow);
+        A11y::restoreListFocus(_modList, createdRow);
         if (_onAnnounce)
-            _onAnnounce("Modulator added.");
+            _onAnnounce(partnerAdded ? "Modulator added to both L and R zones." : "Modulator added.");
     }
     else
     {
         _sm->revertNewEditing();
         populateModulators();
-        A11y::restoreListFocus(_modList, lastRow - 1);
+        A11y::restoreListFocus(_modList, createdRow - 1);
         if (_onAnnounce)
             _onAnnounce("Add modulator cancelled.");
     }
@@ -537,24 +806,33 @@ void GeneratorTablePanel::addModulator()
 
 bool GeneratorTablePanel::editModulatorAtRow(long row, bool commitImmediately)
 {
-    if (_sm == nullptr || row < 0 || row >= static_cast<long>(_modIndices.size()))
+    if (_sm == nullptr || row < 0 || row >= static_cast<long>(_modRows.size()))
         return false;
 
-    EltID modId = _hasZone ? _zoneId : _globalId;
-    modId.typeElement = _hasZone ? (_isPrst ? elementPrstInstMod : elementInstSmplMod)
-                                 : (_isPrst ? elementPrstMod : elementInstMod);
-    modId.indexMod = _modIndices[static_cast<size_t>(row)];
+    const ModRowEntry entry = _modRows[static_cast<size_t>(row)];
+    EltID modId = entry.ownerZoneId;
+    modId.indexMod = entry.modIndex;
     if (!_sm->isValid(modId))
         return false;
 
     const auto &destOptions = Attribute::getAttributeListForMod(_isPrst);
-    const AttributeType curDest = static_cast<AttributeType>(_sm->get(modId, champ_sfModDestOper).wValue);
-    const int curAmt = _sm->get(modId, champ_modAmount).shValue;
+    const ModulatorData origMod = readModulatorData(_sm, modId);
+    const AttributeType curDest = static_cast<AttributeType>(origMod.destOper);
+    const int curAmt = origMod.amount;
+
+    const bool pairedModTarget = (commitImmediately && _hasZone && _hasPartnerZone && !entry.isRightOnly &&
+                                  entry.partnerModIndex >= 0 && _sm->isValid(_partnerZoneId));
+    const wxString modTargetLabel = (_hasZone && _hasPartnerZone)
+        ? (entry.isRightOnly ? wxString("Target: Right Zone Only")
+                             : (pairedModTarget || !commitImmediately ? wxString("Target: Stereo Zone (L + R)")
+                                                                      : wxString("Target: Left Zone Only (no matching Right modulator)")))
+        : (_hasZone ? wxString("Target: Selected Zone") : wxString("Target: Global Zone"));
 
     wxDialog dlg(this, wxID_ANY, "Edit Modulator", wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE);
     A11y::applySystemTheme(&dlg);
     A11y::installSysColourHandler(&dlg);
     auto * sizer = new wxBoxSizer(wxVERTICAL);
+    sizer->Add(new wxStaticText(&dlg, wxID_ANY, modTargetLabel), 0, wxALL, 10);
     auto * grid = new wxFlexGridSizer(2, 8, 8);
     grid->AddGrowableCol(1, 1);
 
@@ -572,7 +850,7 @@ bool GeneratorTablePanel::editModulatorAtRow(long row, bool commitImmediately)
 
     auto * spinAmt = A11y::addSpinField(&dlg, grid, "&Modulation Amount:", -32768, 32767, curAmt);
 
-    sizer->Add(grid, 0, wxALL | wxEXPAND, 10);
+    sizer->Add(grid, 0, wxLEFT | wxRIGHT | wxBOTTOM | wxEXPAND, 10);
     sizer->Add(dlg.CreateStdDialogButtonSizer(wxOK | wxCANCEL), 0, wxALL | wxEXPAND, 10);
     dlg.SetSizerAndFit(sizer);
     dlg.CentreOnParent();
@@ -580,6 +858,7 @@ bool GeneratorTablePanel::editModulatorAtRow(long row, bool commitImmediately)
         choDest->SetFocus();
     });
 
+    bool partnerUpdated = false;
     const bool accepted = (dlg.ShowModal() == wxID_OK);
     if (accepted)
     {
@@ -595,6 +874,23 @@ bool GeneratorTablePanel::editModulatorAtRow(long row, bool commitImmediately)
         _sm->set(modId, champ_modAmount, amtVal);
         if (commitImmediately)
         {
+            if (pairedModTarget)
+            {
+                EltID pModId = _partnerZoneId;
+                pModId.typeElement = elementInstSmplMod;
+                pModId.indexMod = entry.partnerModIndex;
+                if (_sm->isValid(pModId))
+                {
+                    if (selIdx >= 0 && selIdx < static_cast<int>(destOptions.size()))
+                    {
+                        AttributeValue v{};
+                        v.wValue = static_cast<uint16_t>(destOptions[static_cast<size_t>(selIdx)]);
+                        _sm->set(pModId, champ_sfModDestOper, v);
+                    }
+                    _sm->set(pModId, champ_modAmount, amtVal);
+                    partnerUpdated = true;
+                }
+            }
             _sm->endEditing("modulator:edit");
             populateModulators();
         }
@@ -604,27 +900,54 @@ bool GeneratorTablePanel::editModulatorAtRow(long row, bool commitImmediately)
     {
         A11y::restoreListFocus(_modList, row);
         if (_onAnnounce && accepted)
-            _onAnnounce("Modulator updated.");
+        {
+            if (partnerUpdated)
+                _onAnnounce("Modulator updated for both L and R zones.");
+            else if (_hasZone && _hasPartnerZone)
+                _onAnnounce(entry.isRightOnly ? "Modulator updated on Right zone only."
+                                              : "Modulator updated on Left zone only.");
+            else
+                _onAnnounce("Modulator updated.");
+        }
     }
     return accepted;
 }
 
 void GeneratorTablePanel::deleteModulatorAtRow(long row)
 {
-    if (_sm == nullptr || row < 0 || row >= static_cast<long>(_modIndices.size()))
+    if (_sm == nullptr || row < 0 || row >= static_cast<long>(_modRows.size()))
         return;
 
-    EltID modId = _hasZone ? _zoneId : _globalId;
-    modId.typeElement = _hasZone ? (_isPrst ? elementPrstInstMod : elementInstSmplMod)
-                                 : (_isPrst ? elementPrstMod : elementInstMod);
-    modId.indexMod = _modIndices[static_cast<size_t>(row)];
+    const ModRowEntry entry = _modRows[static_cast<size_t>(row)];
+    EltID modId = entry.ownerZoneId;
+    modId.indexMod = entry.modIndex;
     if (!_sm->isValid(modId))
         return;
 
     _sm->remove(modId);
+    bool partnerDeleted = false;
+    if (_hasZone && _hasPartnerZone && !entry.isRightOnly && entry.partnerModIndex >= 0 && _sm->isValid(_partnerZoneId))
+    {
+        EltID pModId = _partnerZoneId;
+        pModId.typeElement = elementInstSmplMod;
+        pModId.indexMod = entry.partnerModIndex;
+        if (_sm->isValid(pModId))
+        {
+            _sm->remove(pModId);
+            partnerDeleted = true;
+        }
+    }
     _sm->endEditing("modulator:delete");
     populateModulators();
     A11y::restoreListFocus(_modList, row);
     if (_onAnnounce)
-        _onAnnounce("Modulator deleted.");
+    {
+        if (partnerDeleted)
+            _onAnnounce("Modulator deleted from both L and R zones.");
+        else if (_hasZone && _hasPartnerZone)
+            _onAnnounce(entry.isRightOnly ? "Modulator deleted from Right zone only."
+                                          : "Modulator deleted from Left zone only.");
+        else
+            _onAnnounce("Modulator deleted.");
+    }
 }

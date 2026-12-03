@@ -11,74 +11,13 @@
 #include "sampleutils.h"
 #include "smpl.h"
 #include "soundfont.h"
+#include "soundfontbinder.h"
 #include "soundfontmanager.h"
 #include "soundfonts.h"
 #include "utils.h"
 #include <wx/weakref.h>
 #include <algorithm>
 #include <vector>
-
-namespace
-{
-bool isLeftChannelType(SFSampleLink link)
-{
-    return link == leftSample || link == RomLeftSample;
-}
-
-bool isRightChannelType(SFSampleLink link)
-{
-    return link == rightSample || link == RomRightSample;
-}
-
-bool isLinkedChannelType(SFSampleLink link)
-{
-    return link == linkedSample || link == RomLinkedSample;
-}
-
-bool isStereoCandidateType(SFSampleLink link)
-{
-    return isLeftChannelType(link) || isRightChannelType(link) || isLinkedChannelType(link);
-}
-
-bool resolveMutualStereoPair(Soundfont * sf, int sampleIdx, int &outLeftIdx, int &outRightIdx)
-{
-    if (sf == nullptr || sampleIdx < 0)
-        return false;
-    Smpl * sA = sf->getSample(sampleIdx);
-    if (sA == nullptr || sA->isHidden() || !isStereoCandidateType(sA->_sfSampleType))
-        return false;
-
-    const int partnerIdx = static_cast<int>(sA->_wSampleLink);
-    if (partnerIdx == sampleIdx || partnerIdx < 0)
-        return false;
-
-    Smpl * sB = sf->getSample(partnerIdx);
-    if (sB == nullptr || sB->isHidden() || !isStereoCandidateType(sB->_sfSampleType))
-        return false;
-    if (static_cast<int>(sB->_wSampleLink) != sampleIdx)
-        return false;
-
-    if (isLeftChannelType(sA->_sfSampleType) && isRightChannelType(sB->_sfSampleType))
-    {
-        outLeftIdx = sampleIdx;
-        outRightIdx = partnerIdx;
-        return true;
-    }
-    if (isRightChannelType(sA->_sfSampleType) && isLeftChannelType(sB->_sfSampleType))
-    {
-        outLeftIdx = partnerIdx;
-        outRightIdx = sampleIdx;
-        return true;
-    }
-    if (isLinkedChannelType(sA->_sfSampleType) && isLinkedChannelType(sB->_sfSampleType))
-    {
-        outLeftIdx = std::min(sampleIdx, partnerIdx);
-        outRightIdx = std::max(sampleIdx, partnerIdx);
-        return true;
-    }
-    return false;
-}
-} // namespace
 
 SoundfontTreePanel::SoundfontTreePanel(wxWindow * parent,
                                        SoundfontManager * sm,
@@ -224,9 +163,17 @@ std::string SoundfontTreePanel::makeKey(const EltID &id)
 
 std::string SoundfontTreePanel::makeStereoGroupKey(const EltID &idA, const EltID &idB)
 {
+    if (idA.typeElement == elementInstSmpl)
+    {
+        const int lo = std::min(idA.indexElt2, idB.indexElt2);
+        const int hi = std::max(idA.indexElt2, idB.indexElt2);
+        return "stereo:zone:" + std::to_string(idA.indexSf2) + ":" +
+               std::to_string(idA.indexElt) + ":" +
+               std::to_string(lo) + ":" + std::to_string(hi);
+    }
     const int lo = std::min(idA.indexElt, idB.indexElt);
     const int hi = std::max(idA.indexElt, idB.indexElt);
-    return "stereo:" + std::to_string(idA.indexSf2) + ":" +
+    return "stereo:smpl:" + std::to_string(idA.indexSf2) + ":" +
            std::to_string(lo) + ":" + std::to_string(hi);
 }
 
@@ -277,12 +224,28 @@ wxString SoundfontTreePanel::shortElementName(const wxTreeItemId &item) const
     if (data->isStereoGroup && _sm != nullptr)
     {
         Soundfont * sf = _sm->getSoundfonts()->getSoundfont(_sf2Index);
-        Smpl * sL = sf ? sf->getSample(data->id.indexElt) : nullptr;
-        Smpl * sR = sf ? sf->getSample(data->partnerId.indexElt) : nullptr;
-        if (sL != nullptr && sR != nullptr)
+        if (sf != nullptr && data->id.typeElement == elementSmpl)
         {
-            const std::string baseName = SampleUtils::deriveStereoBaseName(sL->display(), sR->display());
-            return A11y::toWx(baseName.empty() ? sL->display() : baseName);
+            Smpl * sL = sf->getSample(data->id.indexElt);
+            Smpl * sR = sf->getSample(data->partnerId.indexElt);
+            if (sL != nullptr && sR != nullptr)
+            {
+                const std::string baseName = SampleUtils::deriveStereoBaseName(sL->display(), sR->display());
+                return A11y::toWx(baseName.empty() ? sL->display() : baseName);
+            }
+        }
+        else if (sf != nullptr && data->id.typeElement == elementInstSmpl)
+        {
+            InstPrst * inst = sf->getInstrument(data->id.indexElt);
+            Division * divL = inst ? inst->getDivision(data->id.indexElt2) : nullptr;
+            Division * divR = inst ? inst->getDivision(data->partnerId.indexElt2) : nullptr;
+            Smpl * sL = (divL && divL->isSet(champ_sampleID)) ? sf->getSample(divL->getGen(champ_sampleID).wValue) : nullptr;
+            Smpl * sR = (divR && divR->isSet(champ_sampleID)) ? sf->getSample(divR->getGen(champ_sampleID).wValue) : nullptr;
+            if (sL != nullptr && sR != nullptr)
+            {
+                const std::string baseName = SampleUtils::deriveStereoBaseName(sL->display(), sR->display());
+                return A11y::toWx(baseName.empty() ? sL->display() : baseName) + " stereo zone";
+            }
         }
     }
     return shortElementName(data->id);
@@ -428,10 +391,19 @@ wxString SoundfontTreePanel::describeElement(const EltID &id) const
             break;
         }
         std::string smplName = "Unknown";
+        std::string chRole;
         if (div->isSet(champ_sampleID))
         {
             if (Smpl * s = sf->getSample(div->getGen(champ_sampleID).wValue))
+            {
                 smplName = s->display();
+                if (s->_sfSampleType == leftSample || s->_sfSampleType == RomLeftSample)
+                    chRole = "Left, ";
+                else if (s->_sfSampleType == rightSample || s->_sfSampleType == RomRightSample)
+                    chRole = "Right, ";
+                else if (s->_sfSampleType == linkedSample || s->_sfSampleType == RomLinkedSample)
+                    chRole = "Linked, ";
+            }
         }
         RangesType kr{0, 127};
         if (div->isSet(champ_keyRange))
@@ -444,8 +416,9 @@ wxString SoundfontTreePanel::describeElement(const EltID &id) const
         else if (inst->getGlobalDivision()->isSet(champ_velRange))
             vr = inst->getGlobalDivision()->getGen(champ_velRange).rValue;
 
-        base = wxString::Format("%s (Zone, Keys %s-%s, Vel %u-%u)",
+        base = wxString::Format("%s (Zone, %sKeys %s-%s, Vel %u-%u)",
                                 A11y::toWx(smplName),
+                                A11y::toWx(chRole),
                                 A11y::toWx(knm->getKeyName(kr.byLo)),
                                 A11y::toWx(knm->getKeyName(kr.byHi)),
                                 vr.byLo, vr.byHi);
@@ -508,8 +481,58 @@ wxString SoundfontTreePanel::describeStereoGroup(const EltID &leftId, const EltI
     if (_sm == nullptr)
         return "Stereo Group";
     Soundfont * sf = _sm->getSoundfonts()->getSoundfont(_sf2Index);
-    Smpl * sL = sf ? sf->getSample(leftId.indexElt) : nullptr;
-    Smpl * sR = sf ? sf->getSample(rightId.indexElt) : nullptr;
+    if (sf == nullptr)
+        return "Stereo Group";
+
+    auto * knm = KeyNameManager::getInstance();
+
+    if (leftId.typeElement == elementInstSmpl)
+    {
+        InstPrst * inst = sf->getInstrument(leftId.indexElt);
+        Division * divL = inst ? inst->getDivision(leftId.indexElt2) : nullptr;
+        Division * divR = inst ? inst->getDivision(rightId.indexElt2) : nullptr;
+        if (inst == nullptr || divL == nullptr || divR == nullptr)
+            return "Stereo Zone";
+
+        Smpl * sL = divL->isSet(champ_sampleID) ? sf->getSample(divL->getGen(champ_sampleID).wValue) : nullptr;
+        Smpl * sR = divR->isSet(champ_sampleID) ? sf->getSample(divR->getGen(champ_sampleID).wValue) : nullptr;
+        std::string baseName = (sL && sR) ? SampleUtils::deriveStereoBaseName(sL->display(), sR->display()) : "";
+        if (baseName.empty())
+            baseName = sL ? sL->display() : "Stereo Zone";
+
+        auto effectiveDivRange = [inst](Division * div, AttributeType champ) -> RangesType {
+            if (div->isSet(champ))
+                return div->getGen(champ).rValue;
+            if (inst->getGlobalDivision()->isSet(champ))
+                return inst->getGlobalDivision()->getGen(champ).rValue;
+            return RangesType{0, 127};
+        };
+
+        const RangesType krL = effectiveDivRange(divL, champ_keyRange);
+        const RangesType krR = effectiveDivRange(divR, champ_keyRange);
+        const std::string keysTxt = (krL.byLo == krR.byLo && krL.byHi == krR.byHi)
+            ? ("Keys " + knm->getKeyName(krL.byLo) + "-" + knm->getKeyName(krL.byHi))
+            : ("Keys Mixed (L " + knm->getKeyName(krL.byLo) + "-" + knm->getKeyName(krL.byHi) +
+               ", R " + knm->getKeyName(krR.byLo) + "-" + knm->getKeyName(krR.byHi) + ")");
+
+        const RangesType vrL = effectiveDivRange(divL, champ_velRange);
+        const RangesType vrR = effectiveDivRange(divR, champ_velRange);
+        const std::string velTxt = (vrL.byLo == vrR.byLo && vrL.byHi == vrR.byHi)
+            ? ("Vel " + std::to_string(vrL.byLo) + "-" + std::to_string(vrL.byHi))
+            : ("Vel Mixed (L " + std::to_string(vrL.byLo) + "-" + std::to_string(vrL.byHi) +
+               ", R " + std::to_string(vrR.byLo) + "-" + std::to_string(vrR.byHi) + ")");
+
+        wxString label = wxString::Format("%s (Stereo Zone, %s, %s)",
+                                          A11y::toWx(baseName),
+                                          A11y::toWx(keysTxt),
+                                          A11y::toWx(velTxt));
+        if (_markedKeys.count(makeStereoGroupKey(leftId, rightId)) > 0)
+            label += ", [Selected]";
+        return label;
+    }
+
+    Smpl * sL = sf->getSample(leftId.indexElt);
+    Smpl * sR = sf->getSample(rightId.indexElt);
     if (sL == nullptr || sR == nullptr)
         return "Stereo Group";
 
@@ -523,7 +546,6 @@ wxString SoundfontTreePanel::describeStereoGroup(const EltID &leftId, const EltI
         ? (std::to_string(rateL) + " Hz")
         : (std::to_string(rateL) + "/" + std::to_string(rateR) + " Hz");
 
-    auto * knm = KeyNameManager::getInstance();
     const uint32_t rootL = sL->_sound.getUInt32(champ_byOriginalPitch);
     const uint32_t rootR = sR->_sound.getUInt32(champ_byOriginalPitch);
     const std::string rootTxt = (rootL == rootR)
@@ -565,6 +587,20 @@ void SoundfontTreePanel::updateItemPresentation(const wxTreeItemId &item)
     else
         _tree->SetItemText(item, describeElement(data->id));
     _tree->SetItemBold(item, isMarkableItem(item) && _markedKeys.count(key) > 0);
+}
+
+void SoundfontTreePanel::refreshSubtreePresentation(const wxTreeItemId &node)
+{
+    if (_tree == nullptr || !node.IsOk())
+        return;
+    updateItemPresentation(node);
+    wxTreeItemIdValue cookie;
+    for (wxTreeItemId child = _tree->GetFirstChild(node, cookie);
+         child.IsOk();
+         child = _tree->GetNextChild(node, cookie))
+    {
+        refreshSubtreePresentation(child);
+    }
 }
 
 void SoundfontTreePanel::toggleMarkCurrent()
@@ -776,8 +812,8 @@ void SoundfontTreePanel::unmarkIds(const IdList &ids)
             if (it != _itemMap.end() && it->second.IsOk())
                 updateItemPresentation(it->second);
         }
-        auto gIt = _groupMapBySampleKey.find(key);
-        if (gIt != _groupMapBySampleKey.end() && gIt->second.IsOk())
+        auto gIt = _groupMapByMemberKey.find(key);
+        if (gIt != _groupMapByMemberKey.end() && gIt->second.IsOk())
         {
             const std::string gKey = keyForItem(gIt->second);
             if (_markedKeys.erase(gKey) > 0)
@@ -812,7 +848,7 @@ void SoundfontTreePanel::collectMarkedInSubtree(const wxTreeItemId &node, IdList
         EltID copy = data->id;
         if ((_sm == nullptr || _sm->isValid(copy)) && !out.contains(data->id))
             out.push_back(data->id);
-        if (data->isStereoGroup && data->partnerId.typeElement == elementSmpl)
+        if (data->isStereoGroup && data->partnerId.typeElement != elementUnknown)
         {
             EltID partnerCopy = data->partnerId;
             if ((_sm == nullptr || _sm->isValid(partnerCopy)) && !out.contains(data->partnerId))
@@ -849,7 +885,7 @@ IdList SoundfontTreePanel::selectedIds() const
             if (data != nullptr && data->id.typeElement != elementUnknown)
             {
                 result.push_back(data->id);
-                if (data->isStereoGroup && data->partnerId.typeElement == elementSmpl)
+                if (data->isStereoGroup && data->partnerId.typeElement != elementUnknown)
                     result.push_back(data->partnerId);
                 return result;
             }
@@ -872,6 +908,8 @@ void SoundfontTreePanel::rebuildTree(const EltID &preferSelectId, bool preferSte
 
     ++_rebuildGeneration;
     _rebuildPending = false;
+    _pendingPairCheckInsts.clear();
+    _pairVerifyPending = false;
     _pendingRestoreId = EltID(elementUnknown);
     _pendingRestoreGroup = false;
 
@@ -901,7 +939,55 @@ void SoundfontTreePanel::rebuildTree(const EltID &preferSelectId, bool preferSte
     _tree->Freeze();
     _tree->DeleteAllItems();
     _itemMap.clear();
-    _groupMapBySampleKey.clear();
+    _groupMapByMemberKey.clear();
+
+    auto appendStereoGroupNode = [&](const wxTreeItemId &parentNode,
+                                     const EltID &leftId,
+                                     const EltID &rightId,
+                                     bool parentAlreadyMatched) -> bool {
+        const wxString groupLabel = describeStereoGroup(leftId, rightId);
+        const wxString leftLabel = describeElement(leftId);
+        const wxString rightLabel = describeElement(rightId);
+
+        const bool groupMatches = matchesFilter(groupLabel);
+        const bool leftMatches = matchesFilter(leftLabel);
+        const bool rightMatches = matchesFilter(rightLabel);
+        if (!filter.empty() && !parentAlreadyMatched && !groupMatches && !leftMatches && !rightMatches)
+            return false;
+
+        const std::string groupKey = makeStereoGroupKey(leftId, rightId);
+        wxTreeItemId groupNode = _tree->AppendItem(parentNode, groupLabel, -1, -1,
+                                                   new TreeItemPayload(leftId, rightId, true));
+        if (_markedKeys.count(groupKey) > 0)
+            _tree->SetItemBold(groupNode, true);
+        _itemMap[groupKey] = groupNode;
+        _groupMapByMemberKey[makeKey(leftId)] = groupNode;
+        _groupMapByMemberKey[makeKey(rightId)] = groupNode;
+
+        if (filter.empty() || parentAlreadyMatched || groupMatches || leftMatches)
+        {
+            wxTreeItemId leftNode = _tree->AppendItem(groupNode, leftLabel, -1, -1,
+                                                      new TreeItemPayload(leftId));
+            if (_markedKeys.count(makeKey(leftId)) > 0)
+                _tree->SetItemBold(leftNode, true);
+            _itemMap[makeKey(leftId)] = leftNode;
+        }
+        if (filter.empty() || parentAlreadyMatched || groupMatches || rightMatches)
+        {
+            wxTreeItemId rightNode = _tree->AppendItem(groupNode, rightLabel, -1, -1,
+                                                       new TreeItemPayload(rightId));
+            if (_markedKeys.count(makeKey(rightId)) > 0)
+                _tree->SetItemBold(rightNode, true);
+            _itemMap[makeKey(rightId)] = rightNode;
+        }
+
+        if ((!filter.empty() && (leftMatches || rightMatches) && !groupMatches && !parentAlreadyMatched) ||
+            _expandedKeys.count(groupKey) > 0)
+        {
+            _tree->Expand(groupNode);
+        }
+        return true;
+    };
 
     const EltID rootId(elementSf2, _sf2Index);
     wxTreeItemId rootItem = _tree->AddRoot(describeElement(rootId), -1, -1, new TreeItemPayload(rootId));
@@ -924,54 +1010,14 @@ void SoundfontTreePanel::rebuildTree(const EltID &preferSelectId, bool preferSte
             continue;
 
         int leftIdx = -1, rightIdx = -1;
-        if (resolveMutualStereoPair(sf, idx, leftIdx, rightIdx))
+        if (SoundfontBinder::resolveMutualStereoSamplePair(sf, idx, leftIdx, rightIdx))
         {
             visitedSamples.insert(leftIdx);
             visitedSamples.insert(rightIdx);
 
             const EltID leftId(elementSmpl, _sf2Index, leftIdx);
             const EltID rightId(elementSmpl, _sf2Index, rightIdx);
-            const wxString groupLabel = describeStereoGroup(leftId, rightId);
-            const wxString leftLabel = describeElement(leftId);
-            const wxString rightLabel = describeElement(rightId);
-
-            const bool groupMatches = matchesFilter(groupLabel);
-            const bool leftMatches = matchesFilter(leftLabel);
-            const bool rightMatches = matchesFilter(rightLabel);
-            if (!filter.empty() && !groupMatches && !leftMatches && !rightMatches)
-                continue;
-
-            const std::string groupKey = makeStereoGroupKey(leftId, rightId);
-            wxTreeItemId groupNode = _tree->AppendItem(smplRoot, groupLabel, -1, -1,
-                                                       new TreeItemPayload(leftId, rightId, true));
-            if (_markedKeys.count(groupKey) > 0)
-                _tree->SetItemBold(groupNode, true);
-            _itemMap[groupKey] = groupNode;
-            _groupMapBySampleKey[makeKey(leftId)] = groupNode;
-            _groupMapBySampleKey[makeKey(rightId)] = groupNode;
-
-            if (filter.empty() || groupMatches || leftMatches)
-            {
-                wxTreeItemId leftNode = _tree->AppendItem(groupNode, leftLabel, -1, -1,
-                                                          new TreeItemPayload(leftId));
-                if (_markedKeys.count(makeKey(leftId)) > 0)
-                    _tree->SetItemBold(leftNode, true);
-                _itemMap[makeKey(leftId)] = leftNode;
-            }
-            if (filter.empty() || groupMatches || rightMatches)
-            {
-                wxTreeItemId rightNode = _tree->AppendItem(groupNode, rightLabel, -1, -1,
-                                                           new TreeItemPayload(rightId));
-                if (_markedKeys.count(makeKey(rightId)) > 0)
-                    _tree->SetItemBold(rightNode, true);
-                _itemMap[makeKey(rightId)] = rightNode;
-            }
-
-            if ((!filter.empty() && (leftMatches || rightMatches) && !groupMatches) ||
-                _expandedKeys.count(groupKey) > 0)
-            {
-                _tree->Expand(groupNode);
-            }
+            appendStereoGroupNode(smplRoot, leftId, rightId, false);
             continue;
         }
 
@@ -986,12 +1032,87 @@ void SoundfontTreePanel::rebuildTree(const EltID &preferSelectId, bool preferSte
         _itemMap[makeKey(id)] = node;
     }
 
-    auto appendInstOrPrstGroup = [&](const EltID &catId, const auto &collection) {
-        wxTreeItemId catRoot = _tree->AppendItem(rootItem, describeElement(catId), -1, -1, new TreeItemPayload(catId));
-        _itemMap[makeKey(catId)] = catRoot;
-        for (int pos = 0; pos < collection.positionCount(); ++pos)
+    // Instruments category (grouping paired stereo L/R zones under a collapsible Stereo Zone node)
+    {
+        const EltID instCatId(elementRootInst, _sf2Index);
+        wxTreeItemId catRoot = _tree->AppendItem(rootItem, describeElement(instCatId), -1, -1,
+                                                 new TreeItemPayload(instCatId));
+        _itemMap[makeKey(instCatId)] = catRoot;
+        const auto &insts = sf->getInstruments();
+        for (int pos = 0; pos < insts.positionCount(); ++pos)
         {
-            InstPrst * parentElt = collection.atPosition(pos);
+            InstPrst * parentElt = insts.atPosition(pos);
+            if (parentElt == nullptr || parentElt->isHidden())
+                continue;
+            const EltID parentEltId = parentElt->getId();
+            const wxString parentLabel = describeElement(parentEltId);
+            const bool parentMatches = matchesFilter(parentLabel);
+
+            const std::vector<StereoZoneEntry> zoneEntries =
+                SoundfontBinder::groupInstrumentZones(sf, _sf2Index, parentEltId.indexElt);
+
+            std::vector<StereoZoneEntry> visibleEntries;
+            for (const StereoZoneEntry &entry : zoneEntries)
+            {
+                if (entry.isStereoPair)
+                {
+                    if (filter.empty() || parentMatches ||
+                        matchesFilter(describeStereoGroup(entry.primaryZoneId, entry.partnerZoneId)) ||
+                        matchesFilter(describeElement(entry.primaryZoneId)) ||
+                        matchesFilter(describeElement(entry.partnerZoneId)))
+                    {
+                        visibleEntries.push_back(entry);
+                    }
+                }
+                else
+                {
+                    if (filter.empty() || parentMatches || matchesFilter(describeElement(entry.primaryZoneId)))
+                        visibleEntries.push_back(entry);
+                }
+            }
+
+            if (!filter.empty() && !parentMatches && visibleEntries.empty())
+                continue;
+
+            const std::string parentKey = makeKey(parentEltId);
+            wxTreeItemId parentNode = _tree->AppendItem(catRoot, parentLabel, -1, -1, new TreeItemPayload(parentEltId));
+            if (_markedKeys.count(parentKey) > 0)
+                _tree->SetItemBold(parentNode, true);
+            _itemMap[parentKey] = parentNode;
+
+            for (const StereoZoneEntry &entry : visibleEntries)
+            {
+                if (entry.isStereoPair)
+                {
+                    appendStereoGroupNode(parentNode, entry.primaryZoneId, entry.partnerZoneId, parentMatches);
+                }
+                else
+                {
+                    const wxString divLabel = describeElement(entry.primaryZoneId);
+                    wxTreeItemId divNode = _tree->AppendItem(parentNode, divLabel, -1, -1,
+                                                             new TreeItemPayload(entry.primaryZoneId));
+                    if (_markedKeys.count(makeKey(entry.primaryZoneId)) > 0)
+                        _tree->SetItemBold(divNode, true);
+                    _itemMap[makeKey(entry.primaryZoneId)] = divNode;
+                }
+            }
+            if (!filter.empty() || _expandedKeys.count(parentKey) > 0)
+                _tree->Expand(parentNode);
+        }
+        if (!filter.empty() || _expandedKeys.count(makeKey(instCatId)) > 0)
+            _tree->Expand(catRoot);
+    }
+
+    // Presets category (flat layers referencing Instruments)
+    {
+        const EltID prstCatId(elementRootPrst, _sf2Index);
+        wxTreeItemId catRoot = _tree->AppendItem(rootItem, describeElement(prstCatId), -1, -1,
+                                                 new TreeItemPayload(prstCatId));
+        _itemMap[makeKey(prstCatId)] = catRoot;
+        const auto &prsts = sf->getPresets();
+        for (int pos = 0; pos < prsts.positionCount(); ++pos)
+        {
+            InstPrst * parentElt = prsts.atPosition(pos);
             if (parentElt == nullptr || parentElt->isHidden())
                 continue;
             EltID parentEltId = parentElt->getId();
@@ -1028,12 +1149,9 @@ void SoundfontTreePanel::rebuildTree(const EltID &preferSelectId, bool preferSte
             if (!filter.empty() || _expandedKeys.count(parentKey) > 0)
                 _tree->Expand(parentNode);
         }
-        if (!filter.empty() || _expandedKeys.count(makeKey(catId)) > 0)
+        if (!filter.empty() || _expandedKeys.count(makeKey(prstCatId)) > 0)
             _tree->Expand(catRoot);
-    };
-
-    appendInstOrPrstGroup(EltID(elementRootInst, _sf2Index), sf->getInstruments());
-    appendInstOrPrstGroup(EltID(elementRootPrst, _sf2Index), sf->getPresets());
+    }
 
     _tree->Expand(rootItem);
     if (!filter.empty() || _expandedKeys.count(makeKey(smplRootId)) > 0)
@@ -1069,19 +1187,20 @@ void SoundfontTreePanel::rebuildTree(const EltID &preferSelectId, bool preferSte
 wxTreeItemId SoundfontTreePanel::findItemById(const EltID &id, bool preferStereoGroup) const
 {
     const std::string key = makeKey(id);
-    if (preferStereoGroup && id.typeElement == elementSmpl)
+    const bool groupCapable = (id.typeElement == elementSmpl || id.typeElement == elementInstSmpl);
+    if (preferStereoGroup && groupCapable)
     {
-        auto git = _groupMapBySampleKey.find(key);
-        if (git != _groupMapBySampleKey.end())
+        auto git = _groupMapByMemberKey.find(key);
+        if (git != _groupMapByMemberKey.end())
             return git->second;
     }
     auto it = _itemMap.find(key);
     if (it != _itemMap.end())
         return it->second;
-    if (id.typeElement == elementSmpl)
+    if (groupCapable)
     {
-        auto git = _groupMapBySampleKey.find(key);
-        if (git != _groupMapBySampleKey.end())
+        auto git = _groupMapByMemberKey.find(key);
+        if (git != _groupMapByMemberKey.end())
             return git->second;
     }
     return wxTreeItemId();
@@ -1161,7 +1280,7 @@ EltID SoundfontTreePanel::findSurvivingNeighbor(const IdList &excluding, bool * 
             return false;
         if (excluding.contains(data->id))
             return false;
-        if (data->isStereoGroup && data->partnerId.typeElement == elementSmpl && excluding.contains(data->partnerId))
+        if (data->isStereoGroup && data->partnerId.typeElement != elementUnknown && excluding.contains(data->partnerId))
             return false;
         outId = data->id;
         if (outIsStereoGroup != nullptr)
@@ -1229,10 +1348,68 @@ void SoundfontTreePanel::scheduleRebuild()
     });
 }
 
+void SoundfontTreePanel::schedulePairVerify(int instIdx)
+{
+    if (instIdx < 0)
+        return;
+    _pendingPairCheckInsts.insert(instIdx);
+    if (_pairVerifyPending)
+        return;
+    _pairVerifyPending = true;
+    const uint64_t scheduledGen = _rebuildGeneration;
+    wxWeakRef<SoundfontTreePanel> weakSelf(this);
+    CallAfter([weakSelf, scheduledGen]() {
+        if (weakSelf == nullptr)
+            return;
+        weakSelf->_pairVerifyPending = false;
+        const std::set<int> instsToCheck = std::move(weakSelf->_pendingPairCheckInsts);
+        weakSelf->_pendingPairCheckInsts.clear();
+
+        if (weakSelf->_rebuildPending || scheduledGen != weakSelf->_rebuildGeneration || weakSelf->_sm == nullptr)
+            return;
+
+        bool mismatch = false;
+        for (int idx : instsToCheck)
+        {
+            const std::vector<StereoZoneEntry> entries =
+                SoundfontBinder::groupInstrumentZones(weakSelf->_sm, weakSelf->_sf2Index, idx);
+            for (const StereoZoneEntry &entry : entries)
+            {
+                const std::string pKey = makeKey(entry.primaryZoneId);
+                auto gIt = weakSelf->_groupMapByMemberKey.find(pKey);
+                const bool wasInGroup = (gIt != weakSelf->_groupMapByMemberKey.end() && gIt->second.IsOk());
+                if (entry.isStereoPair != wasInGroup)
+                {
+                    mismatch = true;
+                    break;
+                }
+                if (entry.isStereoPair)
+                {
+                    auto * gData = dynamic_cast<TreeItemPayload *>(weakSelf->_tree->GetItemData(gIt->second));
+                    if (gData == nullptr ||
+                        std::min(gData->id.indexElt2, gData->partnerId.indexElt2) !=
+                            std::min(entry.primaryZoneId.indexElt2, entry.partnerZoneId.indexElt2) ||
+                        std::max(gData->id.indexElt2, gData->partnerId.indexElt2) !=
+                            std::max(entry.primaryZoneId.indexElt2, entry.partnerZoneId.indexElt2))
+                    {
+                        mismatch = true;
+                        break;
+                    }
+                }
+            }
+            if (mismatch)
+                break;
+        }
+
+        if (mismatch)
+            weakSelf->rebuildTree(weakSelf->selectedId(), weakSelf->isStereoGroupSelected());
+    });
+}
+
 void SoundfontTreePanel::onElementBeingAdded(EltID id)
 {
     _pendingRestoreId = id;
-    _pendingRestoreGroup = (id.typeElement == elementSmpl && _sm != nullptr);
+    _pendingRestoreGroup = ((id.typeElement == elementSmpl || id.typeElement == elementInstSmpl) && _sm != nullptr);
     scheduleRebuild();
 }
 
@@ -1253,9 +1430,9 @@ void SoundfontTreePanel::onElementUpdated(EltID id)
     {
         Soundfont * sf = _sm->getSoundfonts()->getSoundfont(_sf2Index);
         int leftIdx = -1, rightIdx = -1;
-        const bool isNowMutualPair = resolveMutualStereoPair(sf, id.indexElt, leftIdx, rightIdx);
-        auto gIt = _groupMapBySampleKey.find(makeKey(id));
-        const bool wasInGroup = (gIt != _groupMapBySampleKey.end() && gIt->second.IsOk());
+        const bool isNowMutualPair = SoundfontBinder::resolveMutualStereoSamplePair(sf, id.indexElt, leftIdx, rightIdx);
+        auto gIt = _groupMapByMemberKey.find(makeKey(id));
+        const bool wasInGroup = (gIt != _groupMapByMemberKey.end() && gIt->second.IsOk());
         if (isNowMutualPair != wasInGroup)
         {
             scheduleRebuild();
@@ -1274,12 +1451,26 @@ void SoundfontTreePanel::onElementUpdated(EltID id)
             updateItemPresentation(gIt->second);
         }
     }
+    else if (id.typeElement == elementInstSmpl && _sm != nullptr)
+    {
+        auto gIt = _groupMapByMemberKey.find(makeKey(id));
+        if (gIt != _groupMapByMemberKey.end() && gIt->second.IsOk())
+            updateItemPresentation(gIt->second);
+        schedulePairVerify(id.indexElt);
+    }
 
     wxTreeItemId item = findItemById(id, false);
     if (item.IsOk())
-        updateItemPresentation(item);
+    {
+        if (id.typeElement == elementInst || id.typeElement == elementPrst)
+            refreshSubtreePresentation(item);
+        else
+            updateItemPresentation(item);
+    }
     else
+    {
         scheduleRebuild();
+    }
 }
 
 void SoundfontTreePanel::onElementBeingDeleted(EltID id, bool /*storeExpandedState*/)

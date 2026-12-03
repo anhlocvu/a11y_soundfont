@@ -28,8 +28,9 @@ Use this checklist with **NVDA** (or **NVDA Speech Viewer**: `NVDA Menu -> Tools
 
 ## 4. Instrument/Preset Creation, Mapping & Generator Table (`wxListCtrl`)
 - [ ] Press `Ctrl+Shift+I` -> create an Instrument, verify tree announcement.
-- [ ] Select a Sample in the tree -> `Authoring -> Bind Sample to Instrument...` -> select Instrument -> verify Zone appears (`"... (Zone, Keys C-1-G9, Vel 0-127)"`).
-- [ ] Mark multiple Samples in the tree using `Space` (moving with `Down Arrow` keeps prior marks), `Shift+Down`, or `Ctrl+A`, verify `, [Selected]` suffix and count announcements, press `Escape` to clear, then re-mark and run `Authoring -> Bind Sample to Instrument...` once to bind all marked Samples together.
+- [ ] Select a Sample or Stereo Sample Group in the tree -> `Authoring -> Bind Sample to Instrument...` -> select Instrument -> verify mono Zone appears (`"... (Zone, Keys C-1-G9, Vel 0-127)"`) or stereo pair appears as a collapsible Stereo Zone Group (`"snare (Stereo Zone, Keys C-1-G9, Vel 0-127)"`, expandable via `Right Arrow` to `snare_L` and `snare_R`).
+- [ ] Select a Stereo Zone Group node -> press `F6` -> edit `Key range` (`C2-C4`) or `Velocity range` (`64-127`) once -> confirm both L and R zones update in 1 Undo step (`Ctrl+Z`), `Pan` stays `Mixed (L: -50.000, R: 50.000)`, and tree labels refresh immediately.
+- [ ] Mark multiple Samples or Stereo Zone Groups in the tree using `Space` (moving with `Down Arrow` keeps prior marks), `Shift+Down`, or `Ctrl+A`, verify `, [Selected]` suffix and count announcements, press `Escape` to clear, then re-mark and run `Authoring -> Bind Sample to Instrument...` or `Ctrl+D` / `Del`.
 - [ ] Press `F6`, Tab into `"SF2 Generators Table"`. Press `Down Arrow` through rows; NVDA reads Parameter name, Global Value, Zone Value, Notes.
 - [ ] Press `Enter` or `F2` on `Key range` -> `"Edit Generator: Key range"` dialog opens, enter `C2-C5` -> press `Enter`. Verify NVDA announces new value and focus returns to the exact `Key range` row.
 - [ ] Switch to `"Modulators"` tab (`Ctrl+PageDown`), add/edit/delete a modulator, verify neighbor row retains focus on deletion; press `Ctrl+Tab` to switch open SoundFont tabs cleanly.

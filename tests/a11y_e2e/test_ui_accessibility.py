@@ -540,3 +540,143 @@ def test_stereo_sample_group_autotune_and_toggle_audition(launched_app, tmp_path
     assert win.child_window(title="Play Reference Note (F9)", control_type="Button").exists(timeout=3)
 
 
+def test_instrument_stereo_zone_group_and_paired_editing(launched_app, tmp_path):
+    _, win = launched_app
+    wav_path = tmp_path / "snare.wav"
+    _write_stereo_sine_wav(wav_path, freq_hz=440.0, rate=44100, seconds=0.5)
+
+    hmenu = user32.GetMenu(win.handle)
+    import_cmd = _find_menu_id(hmenu, "Import Audio Samples")
+    assert import_cmd is not None and import_cmd > 0
+    user32.PostMessageW(win.handle, WM_COMMAND, import_cmd, 0)
+
+    file_dlg = _find_dialog(win, title="Import Audio Samples", timeout=6.0)
+    name_edit = file_dlg.child_window(title="File name:", control_type="Edit")
+    if not name_edit.exists(timeout=1.0):
+        name_edit = file_dlg.child_window(control_type="Edit")
+    name_edit.set_edit_text(str(wav_path))
+    time.sleep(0.15)
+    open_btn = file_dlg.child_window(auto_id="1", control_type="Button")
+    if open_btn.exists(timeout=1.0):
+        open_btn.invoke()
+    else:
+        file_dlg.child_window(title="Open", control_type="Button", found_index=0).invoke()
+    file_dlg.wait_not("visible", timeout=5)
+    time.sleep(0.4)
+
+    tree = win.child_window(title="SoundFont Structure Tree", control_type="Tree")
+    tree.wait("visible", timeout=5)
+    sample_group = tree.child_window(title_re=r"snare \(Stereo Group,.*", control_type="TreeItem")
+    sample_group.select()
+    time.sleep(0.2)
+
+    # Bind stereo sample group to a newly auto-created Instrument
+    bind_cmd = _find_menu_id(hmenu, "Bind Sample to Instrument")
+    assert bind_cmd is not None and bind_cmd > 0
+    user32.PostMessageW(win.handle, WM_COMMAND, bind_cmd, 0)
+    time.sleep(0.4)
+
+    zone_group = tree.child_window(title_re=r"snare \(Stereo Zone, Keys C-1-G9, Vel 0-127.*", control_type="TreeItem")
+    assert zone_group.exists(timeout=5), "Expected collapsible Stereo Zone node under Instrument"
+
+    # Expand Stereo Zone node and confirm both L and R child zones exist
+    zone_group.expand()
+    time.sleep(0.25)
+    assert tree.child_window(title_re=r"snare_L \(Zone, Left, Keys C-1-G9, Vel 0-127\)", control_type="TreeItem").exists(timeout=3)
+    assert tree.child_window(title_re=r"snare_R \(Zone, Right, Keys C-1-G9, Vel 0-127\)", control_type="TreeItem").exists(timeout=3)
+
+    # Re-select parent Stereo Zone node and verify UIA names & Pan Mixed state
+    zone_group.select()
+    time.sleep(0.25)
+    unnamed = _assert_all_interactive_controls_named(win)
+    assert not unnamed, f"Unnamed controls in Stereo Zone Editor view: {unnamed}"
+
+    gen_table = win.child_window(title="SF2 Generators Table")
+    gen_table.wait("visible", timeout=5)
+
+    def _row_texts(row_prefix: str) -> list[str]:
+        row_item = gen_table.child_window(title_re=f"^{row_prefix}.*", control_type="ListItem")
+        if not row_item.exists(timeout=1.5):
+            row_item = gen_table.child_window(title_re=f"^{row_prefix}.*", control_type="DataItem")
+        return [t for t in row_item.texts() if t]
+
+    pan_texts = " | ".join(_row_texts("Pan"))
+    assert "Mixed (L: -50.000, R: 50.000)" in pan_texts, f"Expected Mixed pan on stereo zone, got: {pan_texts}"
+
+    # Edit Velocity range once on the parent Stereo Zone node
+    vel_row = gen_table.child_window(title_re="^Velocity range.*", control_type="ListItem")
+    if not vel_row.exists(timeout=1.5):
+        vel_row = gen_table.child_window(title_re="^Velocity range.*", control_type="DataItem")
+    vel_row.select()
+    time.sleep(0.15)
+    win.child_window(title_re="Edit Parameter.*", control_type="Button").invoke()
+
+    vel_dlg = _find_dialog(win, title_re=r"Edit Generator: Velocity range.*")
+    unnamed_vel = _assert_all_interactive_controls_named(vel_dlg.wrapper_object())
+    assert not unnamed_vel, f"Unnamed controls in Edit Velocity range dialog: {unnamed_vel}"
+    vel_dlg.child_window(control_type="Edit").set_edit_text("64-127")
+    vel_dlg.child_window(title="OK", control_type="Button").invoke()
+    vel_dlg.wait_not("visible", timeout=5)
+    time.sleep(0.3)
+
+    # Edit Key range once on the parent Stereo Zone node
+    key_row = gen_table.child_window(title_re="^Key range.*", control_type="ListItem")
+    if not key_row.exists(timeout=1.5):
+        key_row = gen_table.child_window(title_re="^Key range.*", control_type="DataItem")
+    key_row.select()
+    time.sleep(0.15)
+    win.child_window(title_re="Edit Parameter.*", control_type="Button").invoke()
+
+    key_dlg = _find_dialog(win, title_re=r"Edit Generator: Key range.*")
+    key_dlg.child_window(control_type="Edit").set_edit_text("C2-C4")
+    key_dlg.child_window(title="OK", control_type="Button").invoke()
+    key_dlg.wait_not("visible", timeout=5)
+    time.sleep(0.3)
+
+    # Pan must remain Mixed (-50 / +50) while parent + BOTH L/R children reflect Keys C2-C4, Vel 64-127
+    pan_after = " | ".join(_row_texts("Pan"))
+    assert "Mixed (L: -50.000, R: 50.000)" in pan_after, f"Pan should remain preserved, got: {pan_after}"
+
+    updated_group = tree.child_window(title_re=r"snare \(Stereo Zone, Keys C2-C4, Vel 64-127.*", control_type="TreeItem")
+    assert updated_group.exists(timeout=3)
+    assert tree.child_window(title_re=r"snare_L \(Zone, Left, Keys C2-C4, Vel 64-127\)", control_type="TreeItem").exists(timeout=3)
+    assert tree.child_window(title_re=r"snare_R \(Zone, Right, Keys C2-C4, Vel 64-127\)", control_type="TreeItem").exists(timeout=3)
+
+    # Duplicate Stereo Zone Group atomically, then Undo back to 1 group, then Delete both zones
+    updated_group.select()
+    time.sleep(0.15)
+    dup_cmd = _find_menu_id(hmenu, "Duplicate Selected")
+    assert dup_cmd is not None and dup_cmd > 0
+    user32.PostMessageW(win.handle, WM_COMMAND, dup_cmd, 0)
+    time.sleep(0.35)
+    dup_matches = [
+        item for item in tree.descendants(control_type="TreeItem")
+        if (item.element_info.name or "").startswith("snare (Stereo Zone, Keys C2-C4, Vel 64-127")
+    ]
+    assert len(dup_matches) == 2, f"Expected 2 Stereo Zone groups after Duplicate, got {len(dup_matches)}"
+
+    undo_cmd = _find_menu_id(hmenu, "Undo")
+    assert undo_cmd is not None and undo_cmd > 0
+    user32.PostMessageW(win.handle, WM_COMMAND, undo_cmd, 0)
+    time.sleep(0.35)
+    undo_matches = [
+        item for item in tree.descendants(control_type="TreeItem")
+        if (item.element_info.name or "").startswith("snare (Stereo Zone, Keys C2-C4, Vel 64-127")
+    ]
+    assert len(undo_matches) == 1, f"Expected 1 Stereo Zone group after Undo, got {len(undo_matches)}"
+
+    tree.child_window(title_re=r"snare \(Stereo Zone, Keys C2-C4, Vel 64-127.*", control_type="TreeItem").select()
+    time.sleep(0.15)
+    del_cmd = _find_menu_id(hmenu, "Delete Selected")
+    assert del_cmd is not None and del_cmd > 0
+    user32.PostMessageW(win.handle, WM_COMMAND, del_cmd, 0)
+    time.sleep(0.35)
+    rem_matches = [
+        item for item in tree.descendants(control_type="TreeItem")
+        if "snare" in (item.element_info.name or "")
+        and ("(Zone," in (item.element_info.name or "") or "(Stereo Zone," in (item.element_info.name or ""))
+    ]
+    assert not rem_matches, f"Expected all stereo zones deleted, remaining: {[m.element_info.name for m in rem_matches]}"
+
+
+
